@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
+*.html
+ui_ready_bundle/
+.DS_Store
