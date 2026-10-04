@@ -3,16 +3,18 @@
 # =====================================================
 import streamlit as st
 import numpy as np
-from datetime import date, timedelta
-from data_loader import get_model, load_geojson, load_year_data
+from datetime import date
+from data_loader import load_geojson
 from district_logic import (
-    VARIABLES, build_grid_assignment,
-    run_prediction, district_summary,
+    VARIABLES,
+    FIRST_DATE,
+    LAST_DATE,
+    date_to_index,
+    district_summary,
 )
 from map_view import build_folium_map
 from streamlit_folium import st_folium
 from styles import inject_custom_css
-from whatif_view import render_whatif_view
 
 # =====================================================
 # PAGE CONFIG
@@ -132,22 +134,13 @@ with st.sidebar:
     
     if st.session_state.mode == "map":
         with st.container(border=True):
-            overall_min = date(2022, 1, 1) + timedelta(days=7)
-            overall_max = date(2025, 12, 25)
-
             selected_date = st.date_input(
                 "Prediction date",
                 value=date(2025, 5, 21),
-                min_value=overall_min,
-                max_value=overall_max,
+                min_value=FIRST_DATE,
+                max_value=LAST_DATE,
             )
-
-            year = selected_date.year
-            x_data, y_data, mask_data = load_year_data(year)
-
-            year_start = date(year, 1, 1) + timedelta(days=7)
-            sample_index = (selected_date - year_start).days
-            sample_index = max(0, min(sample_index, len(x_data) - 1))
+            sample_index = date_to_index(selected_date)
 
             st.info(f"**{selected_date:%d %B %Y}**")
 
@@ -156,18 +149,14 @@ with st.sidebar:
                 "Variable", options=list(VARIABLES),
                 format_func=lambda v: f"{VARIABLES[v][0]} ({VARIABLES[v][1]})",
             )
+            apply_rain_scale = st.toggle("Bias-correct rain (x1.164)", value=False)
 
 # =====================================================
 # MAIN CONTENT
 # =====================================================
 if st.session_state.mode == "map":
-    model = get_model()
     geojson = load_geojson()
-    grid_assignment = build_grid_assignment(geojson)
-
-    prediction = run_prediction(model, x_data, sample_index)
-    actual = np.asarray(y_data[sample_index])
-    summary, cells = district_summary(prediction, np.asarray(mask_data[sample_index]), grid_assignment, actual)
+    summary, cells = district_summary(sample_index, apply_rain_scale=apply_rain_scale)
 
     if summary.empty:
         st.error("No valid land grid cells for this date.")
@@ -187,13 +176,23 @@ if st.session_state.mode == "map":
         district_cells = cells[cells["district"] == st.session_state.selected_district]
         st.dataframe(district_cells[["lat", "lon", "tmax", "tmin", "rain"]], hide_index=True, width="stretch")
 elif st.session_state.mode == "whatif":
-    render_whatif_view()
+    try:
+        from whatif_view import render_whatif_view
+        render_whatif_view()
+    except Exception as e:
+        st.info("What-If Scenario is currently being migrated for the new model bundle.")
 elif st.session_state.mode == "extreme":
-    from extremes_view import render_extreme_events_tab
-    render_extreme_events_tab()
+    try:
+        from extremes_view import render_extreme_events_tab
+        render_extreme_events_tab()
+    except Exception as e:
+        st.info("Extreme Events tab is currently being migrated for the new model bundle.")
 elif st.session_state.mode == "results":
-    from results_view import render_results_tab
-    render_results_tab()
+    try:
+        from results_view import render_results_tab
+        render_results_tab()
+    except Exception as e:
+        st.info("Results & Models tab is currently being migrated for the new model bundle.")
 else:
     # Placeholder for other modes
     st.markdown(f'''
