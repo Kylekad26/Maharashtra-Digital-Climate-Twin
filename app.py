@@ -149,7 +149,16 @@ with st.sidebar:
                 "Variable", options=list(VARIABLES),
                 format_func=lambda v: f"{VARIABLES[v][0]} ({VARIABLES[v][1]})",
             )
+            display_mode = st.radio(
+                "Display Value",
+                options=["Forecast", "Actual", "Error"],
+                horizontal=True,
+            )
             apply_rain_scale = st.toggle("Bias-correct rain (x1.164)", value=False)
+            skill_layer = st.selectbox(
+                "Skill Layer (Optional)",
+                options=["None", "Model Skill (MAE)", "Persistence Skill (MAE)"],
+            )
 
 # =====================================================
 # MAIN CONTENT
@@ -162,14 +171,29 @@ if st.session_state.mode == "map":
         st.error("No valid land grid cells for this date.")
         st.stop()
 
+    st.caption("Model grid cells, about 11 km. Values are ERA5-Land reanalysis, not station observations.")
+
     if st.session_state.selected_district is None:
-        m = build_folium_map(summary, geojson, variable)
+        m = build_folium_map(
+            summary,
+            geojson,
+            variable,
+            cells_df=cells,
+            display_mode=display_mode,
+            skill_layer=skill_layer if skill_layer != "None" else None,
+        )
         # Render map directly; styling is applied via CSS targeting the iframe wrapper
         map_data = st_folium(m, width="stretch", height=720, key="main_map", returned_objects=["last_object_clicked_tooltip"])
         clicked = map_data.get("last_object_clicked_tooltip")
         if clicked:
-            st.session_state.selected_district = clicked
-            st.rerun()
+            # Handle tooltip if it is district name or formatted string
+            clicked_clean = clicked.split("\n")[0].replace("District:", "").strip().upper()
+            if clicked_clean in summary["district"].values:
+                st.session_state.selected_district = clicked_clean
+                st.rerun()
+            elif clicked in summary["district"].values:
+                st.session_state.selected_district = clicked
+                st.rerun()
     else:
         st.button("← Back to Maharashtra", on_click=lambda: st.session_state.update(selected_district=None))
         st.subheader(f"📍 {st.session_state.selected_district.title()}")
