@@ -1,34 +1,49 @@
-# =====================================================
-# APP.PY — Maharashtra Digital Climate Twin
-# =====================================================
-import streamlit as st
-import numpy as np
+"""Main Streamlit application entry point for the Maharashtra Digital Climate Twin.
+
+Coordinates global layout, custom styling injection, persistent sidebar controls,
+mode navigation, cache warm-up, and tab view routing (Map View, What-If Simulator,
+Extreme Events, Results & Models).
+"""
+
+# ---- Imports ----
 from datetime import date
-from data_loader import load_geojson
+
+import numpy as np
+import streamlit as st
+from streamlit_folium import st_folium
+
+from data_loader import (
+    load_cell_district_overlap,
+    load_cell_taluka_overlap,
+    load_cells_v3_geojson,
+    load_edge_fill_geojson,
+    load_geojson,
+    load_mask_v3,
+    load_meta,
+    load_talukas_geojson,
+)
 from district_logic import (
-    VARIABLES,
     FIRST_DATE,
     LAST_DATE,
+    VARIABLES,
     date_to_index,
     district_summary,
 )
 from map_view import build_folium_map
-from streamlit_folium import st_folium
 from styles import inject_custom_css
 
-# =====================================================
-# PAGE CONFIG
-# =====================================================
-st.set_page_config(page_title="Maharashtra Digital Climate Twin", page_icon="🌦️", layout="wide")
+# ---- Page config ----
+st.set_page_config(
+    page_title="Maharashtra Digital Climate Twin",
+    page_icon="🌦️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-# =====================================================
-# CUSTOM CSS
-# =====================================================
+# ---- Rendering ----
 inject_custom_css()
 
-# =====================================================
-# SESSION STATE
-# =====================================================
+# ---- State initialization ----
 if "intro_shown" not in st.session_state:
     st.session_state.intro_shown = False
 
@@ -128,42 +143,176 @@ for i, (m_key, m_label) in enumerate(modes.items()):
 # =====================================================
 # SIDEBAR CONTROLS — use Streamlit's native collapsible sidebar
 # =====================================================
+# Initialize persistent sidebar state
+if "app_selected_date" not in st.session_state:
+    st.session_state.app_selected_date = date(2025, 5, 21)
+if "app_selected_variable" not in st.session_state:
+    st.session_state.app_selected_variable = "tmax"
+if "rain_bias_corrected" not in st.session_state:
+    st.session_state.rain_bias_corrected = True
+
 with st.sidebar:
     st.markdown("<h1 style='font-size: 1.8em; font-weight: 900; color: #111111; line-height: 1.2; margin-top: -40px; margin-bottom: 0; padding-bottom: 0;'>Maharashtra Climate Twin</h1>", unsafe_allow_html=True)
     st.divider()
-    
-    if st.session_state.mode == "map":
+
+    meta_cfg = load_meta()
+    rain_scale_k = float(meta_cfg.get("rain_scale_k", 1.164))
+
+    # In Extreme Events and Results & Models tabs, hide "Prediction date" and "Variable" radio
+    if st.session_state.mode not in ["extreme", "results"]:
         with st.container(border=True):
             selected_date = st.date_input(
                 "Prediction date",
-                value=date(2025, 5, 21),
+                value=st.session_state.app_selected_date,
                 min_value=FIRST_DATE,
                 max_value=LAST_DATE,
+                key="sidebar_date_input",
             )
+            st.session_state.app_selected_date = selected_date
             sample_index = date_to_index(selected_date)
-
             st.info(f"**{selected_date:%d %B %Y}**")
 
         with st.container(border=True):
+            var_label = "View variable" if st.session_state.mode == "whatif" else "Variable"
+            curr_var_idx = list(VARIABLES).index(st.session_state.app_selected_variable) if st.session_state.app_selected_variable in VARIABLES else 0
             variable = st.radio(
-                "Variable", options=list(VARIABLES),
+                var_label,
+                options=list(VARIABLES),
+                index=curr_var_idx,
                 format_func=lambda v: f"{VARIABLES[v][0]} ({VARIABLES[v][1]})",
+                key="sidebar_variable_radio",
             )
-            display_mode = st.radio(
-                "Display Value",
-                options=["Forecast", "Actual", "Error"],
-                horizontal=True,
+            st.session_state.app_selected_variable = variable
+
+            if st.session_state.mode == "whatif":
+                apply_rain_scale = st.toggle(
+                    f"Bias-correct rain (x{rain_scale_k:.3f})",
+                    value=st.session_state.rain_bias_corrected,
+                    key="sidebar_rain_scale",
+                )
+                st.session_state.rain_bias_corrected = apply_rain_scale
+            else:
+                if variable == "rain":
+                    apply_rain_scale = st.toggle(
+                        f"Bias-correct rain (x{rain_scale_k:.3f})",
+                        value=st.session_state.rain_bias_corrected,
+                        key="sidebar_rain_scale",
+                    )
+                    st.session_state.rain_bias_corrected = apply_rain_scale
+                else:
+                    apply_rain_scale = st.session_state.rain_bias_corrected
+    elif st.session_state.mode == "results":
+        selected_date = st.session_state.app_selected_date
+        sample_index = date_to_index(selected_date)
+        variable = st.session_state.app_selected_variable
+        apply_rain_scale = st.session_state.rain_bias_corrected
+
+        with st.container(border=True):
+            st.subheader("Results")
+            res_view = st.radio(
+                "View",
+                options=["Scores", "How it improved", "What worked"],
+                index=0,
+                key="results_view_select",
             )
-            apply_rain_scale = st.toggle("Bias-correct rain (x1.164)", value=False)
-            skill_layer = st.selectbox(
-                "Skill Layer (Optional)",
-                options=["None", "Model Skill (MAE)", "Persistence Skill (MAE)"],
-            )
+            if res_view == "Scores":
+                res_period = st.selectbox(
+                    "Period",
+                    options=["2022-2025 test period", "January to 24 September 2026 (preliminary)"],
+                    index=0,
+                    help=(
+                        "The networks were trained on 2000-2018 and chosen using 2019-2021; "
+                        "2022 onward was held back to measure these scores. "
+                        "2026 data is preliminary and may be revised; July's very heavy rain amounts in particular may be overstated."
+                    ),
+                    key="results_period_select",
+                )
+                res_measure = st.selectbox(
+                    "Measure",
+                    options=[
+                        "Average miss (MAE)",
+                        "Big misses count more (RMSE)",
+                        "Runs high or low (bias)",
+                    ],
+                    index=0,
+                    help=(
+                        "MAE: the average size of the miss, smaller is better. "
+                        "RMSE: like MAE but large misses count more. "
+                        "Bias: above 0 means the forecast runs too high."
+                    ),
+                    key="results_measure_select",
+                )
+                res_var = "Max temp"
+            elif res_view == "How it improved":
+                res_period = "2022-2025 test period"
+                res_measure = "Average miss (MAE)"
+                res_var = st.radio(
+                    "Variable",
+                    options=["Max temp", "Min temp", "Rainfall"],
+                    index=0,
+                    key="results_var_radio",
+                )
+            else:
+                res_period = "2022-2025 test period"
+                res_measure = "Average miss (MAE)"
+                res_var = "Max temp"
+    else:
+        selected_date = st.session_state.app_selected_date
+        sample_index = date_to_index(selected_date)
+        variable = st.session_state.app_selected_variable
+        apply_rain_scale = st.session_state.rain_bias_corrected
+
+    if st.session_state.mode == "whatif":
+        geojson_data = load_geojson()
+        meta_districts = sorted(list(set(f["properties"]["district"] for f in geojson_data["features"])))
+        whatif_region_options = ["All Maharashtra"] + meta_districts
+
+        if "whatif_loaded_district" not in st.session_state:
+            st.session_state.whatif_loaded_district = "All Maharashtra"
+        if "whatif_show_cells" not in st.session_state:
+            st.session_state.whatif_show_cells = False
+
+        with st.container(border=True):
+            st.subheader("Region")
+            with st.form("whatif_region_sidebar_form", clear_on_submit=False):
+                curr_reg_idx = whatif_region_options.index(st.session_state.whatif_loaded_district)
+                selected_sidebar_region = st.selectbox(
+                    "Region",
+                    options=whatif_region_options,
+                    index=curr_reg_idx,
+                    label_visibility="collapsed",
+                )
+                whatif_load_btn = st.form_submit_button("Load", type="primary", width="stretch")
+
+            if whatif_load_btn:
+                if st.session_state.whatif_loaded_district != selected_sidebar_region:
+                    with st.spinner("Loading map..."):
+                        st.session_state.whatif_loaded_district = selected_sidebar_region
+
+            if st.session_state.whatif_loaded_district != "All Maharashtra":
+                st.session_state.whatif_show_cells = st.toggle(
+                    "Show model cells",
+                    value=st.session_state.whatif_show_cells,
+                )
+            else:
+                st.session_state.whatif_show_cells = False
 
 # =====================================================
 # MAIN CONTENT
 # =====================================================
 if st.session_state.mode == "map":
+    # Warm-up on first load
+    if not st.session_state.get("map_warmed_up", False):
+        with st.spinner("Preparing map..."):
+            load_geojson()
+            load_cells_v3_geojson()
+            load_edge_fill_geojson()
+            load_mask_v3()
+            load_cell_district_overlap()
+            load_talukas_geojson()
+            load_cell_taluka_overlap()
+            st.session_state.map_warmed_up = True
+
     geojson = load_geojson()
     summary, cells = district_summary(sample_index, apply_rain_scale=apply_rain_scale)
 
@@ -171,52 +320,120 @@ if st.session_state.mode == "map":
         st.error("No valid land grid cells for this date.")
         st.stop()
 
-    st.caption("Model grid cells, about 11 km. Values are ERA5-Land reanalysis, not station observations.")
+    meta_districts = [f["properties"]["district"] for f in geojson["features"]]
+    meta_districts = sorted(list(set(meta_districts)))
+    region_options = ["All Maharashtra"] + meta_districts
 
-    if st.session_state.selected_district is None:
-        m = build_folium_map(
-            summary,
-            geojson,
-            variable,
-            cells_df=cells,
-            display_mode=display_mode,
-            skill_layer=skill_layer if skill_layer != "None" else None,
-        )
-        # Render map directly; styling is applied via CSS targeting the iframe wrapper
-        map_data = st_folium(m, width="stretch", height=720, key="main_map", returned_objects=["last_object_clicked_tooltip"])
-        clicked = map_data.get("last_object_clicked_tooltip")
-        if clicked:
-            # Handle tooltip if it is district name or formatted string
-            clicked_clean = clicked.split("\n")[0].replace("District:", "").strip().upper()
-            if clicked_clean in summary["district"].values:
-                st.session_state.selected_district = clicked_clean
-                st.rerun()
-            elif clicked in summary["district"].values:
-                st.session_state.selected_district = clicked
-                st.rerun()
-    else:
-        st.button("← Back to Maharashtra", on_click=lambda: st.session_state.update(selected_district=None))
-        st.subheader(f"📍 {st.session_state.selected_district.title()}")
-        district_cells = cells[cells["district"] == st.session_state.selected_district]
-        st.dataframe(district_cells[["lat", "lon", "tmax", "tmin", "rain"]], hide_index=True, width="stretch")
+    # Active loaded region vs pending form region
+    if "loaded_district" not in st.session_state:
+        st.session_state.loaded_district = "All Maharashtra"
+    if "show_model_cells" not in st.session_state:
+        st.session_state.show_model_cells = False
+
+    @st.fragment
+    def render_map_and_panel():
+        map_col, right_col = st.columns([0.75, 0.25])
+
+        with right_col:
+            with st.container(border=True):
+                st.subheader("Region")
+                with st.form("region_form", clear_on_submit=False):
+                    curr_idx = region_options.index(st.session_state.loaded_district)
+                    form_region = st.selectbox(
+                        "Region",
+                        options=region_options,
+                        index=curr_idx,
+                        label_visibility="collapsed",
+                    )
+                    load_btn = st.form_submit_button("Load", type="primary", width="stretch")
+
+                if load_btn:
+                    if st.session_state.loaded_district != form_region:
+                        with st.spinner("Loading map..."):
+                            st.session_state.loaded_district = form_region
+
+                @st.dialog("Why this forecast?", width="large")
+                def show_explain_dialog():
+                    with st.spinner("Analyzing forecast..."):
+                        from explain_text import render_explain_dialog
+                        render_explain_dialog(
+                            date_val=selected_date,
+                            variable=variable,
+                            region=st.session_state.loaded_district,
+                            apply_rain_scale=apply_rain_scale,
+                        )
+
+                if st.button("Explain this forecast", width="stretch"):
+                    show_explain_dialog()
+
+                # Optional cell toggle when in district view
+                if st.session_state.loaded_district != "All Maharashtra":
+                    st.session_state.show_model_cells = st.toggle(
+                        "Show model cells",
+                        value=st.session_state.show_model_cells,
+                    )
+                else:
+                    st.session_state.show_model_cells = False
+
+                show_time_chart = st.toggle(
+                    "Show forecast vs actual",
+                    value=st.session_state.get("show_time_chart", False),
+                    key="toggle_show_time_chart",
+                )
+
+        with map_col:
+            m = build_folium_map(
+                summary_df=summary,
+                districts_geojson=geojson,
+                variable=variable,
+                cells_df=cells,
+                selected_district=st.session_state.loaded_district,
+                scale_mode="Fit to selection",
+                show_cells=st.session_state.show_model_cells,
+                day_idx=sample_index,
+                apply_rain_scale=apply_rain_scale,
+            )
+            # returned_objects=[] prevents click events from triggering any Streamlit rerun
+            st_folium(
+                m,
+                width="stretch",
+                height=720,
+                key="main_map",
+                returned_objects=[],
+            )
+
+        # Isolated chart section below the map, rendered immediately when toggle is active
+        if st.session_state.get("toggle_show_time_chart", False):
+            try:
+                from chart_view import render_forecast_vs_actual_chart
+                render_forecast_vs_actual_chart(
+                    selected_date=selected_date,
+                    variable=variable,
+                    loaded_region=st.session_state.loaded_district,
+                    apply_rain_scale=apply_rain_scale,
+                )
+            except Exception as e:
+                st.exception(e)
+
+    render_map_and_panel()
 elif st.session_state.mode == "whatif":
-    try:
-        from whatif_view import render_whatif_view
-        render_whatif_view()
-    except Exception as e:
-        st.info("What-If Scenario is currently being migrated for the new model bundle.")
+    from whatif_view import render_whatif_view
+    render_whatif_view(
+        sample_index=sample_index,
+        viewing_variable=variable,
+        apply_rain_scale=apply_rain_scale,
+    )
 elif st.session_state.mode == "extreme":
-    try:
-        from extremes_view import render_extreme_events_tab
-        render_extreme_events_tab()
-    except Exception as e:
-        st.info("Extreme Events tab is currently being migrated for the new model bundle.")
+    from extremes_view import render_extreme_events_tab
+    render_extreme_events_tab(apply_rain_scale=apply_rain_scale)
 elif st.session_state.mode == "results":
-    try:
-        from results_view import render_results_tab
-        render_results_tab()
-    except Exception as e:
-        st.info("Results & Models tab is currently being migrated for the new model bundle.")
+    from results_view import render_results_tab
+    render_results_tab(
+        view=st.session_state.get("results_view_select", "Scores"),
+        period=st.session_state.get("results_period_select", "2022-2025 test period"),
+        measure=st.session_state.get("results_measure_select", "Average miss (MAE)"),
+        variable=st.session_state.get("results_var_radio", "Max temp"),
+    )
 else:
     # Placeholder for other modes
     st.markdown(f'''
