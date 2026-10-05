@@ -1,3 +1,7 @@
+"""Obsolete: written for the previous model.
+
+Offline script, not imported by the app.
+"""
 import json
 import time
 import numpy as np

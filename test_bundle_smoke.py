@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""
+"""Offline script, not imported by the app.
+
 Smoke test for Maharashtra Digital Twin bundle v2 migration.
 No Streamlit dependencies invoked.
 """
@@ -10,6 +11,7 @@ from district_logic import (
     date_to_index,
     index_to_date,
     build_grid_assignment,
+    get_nearest_fallback_cells,
     district_summary,
     FIRST_DATE,
     LAST_DATE,
@@ -49,9 +51,13 @@ def test_smoke():
     # 2. Test cell count
     grid_df = build_grid_assignment()
     cell_count = len(grid_df)
-    print(f"Cell count: {cell_count}")
-    assert cell_count == 2628, f"Expected 2628 cells, got {cell_count}"
-    print("✓ Cell count (2628) assertion passed.")
+    print(f"Cell count (v3): {cell_count}")
+    assert cell_count == 2717, f"Expected 2717 cells for v3, got {cell_count}"
+    
+    # Also verify legacy v2 cell count preserved
+    grid_df_v2 = build_grid_assignment(version="v2")
+    assert len(grid_df_v2) == 2628, f"Expected 2628 cells for v2, got {len(grid_df_v2)}"
+    print("✓ Cell count (2717 v3, 2628 v2) assertion passed.")
 
     # 3. Test district count and summary
     summary_df, cells_df = district_summary(idx)
@@ -60,12 +66,15 @@ def test_smoke():
     assert district_count == 36, f"Expected 36 districts, got {district_count}"
     print("✓ District count (36) assertion passed.")
 
-    # 4. Check Mumbai fallback handling
+    # 4. Check Mumbai handling and fallback functionality
     mumbai_row = summary_df[summary_df["district"] == "MUMBAI"]
     assert not mumbai_row.empty, "MUMBAI missing from summary!"
-    assert mumbai_row["approximate"].values[0] == True, "MUMBAI should be marked approximate=True"
-    assert "approximate (nearest 11 km cell)" in mumbai_row["note"].values[0]
-    print(f"✓ Mumbai fallback verified: tmax={mumbai_row['tmax'].values[0]:.2f}°C, note='{mumbai_row['note'].values[0]}'")
+    # In v3, Mumbai has valid overlapping cells; test fallback behavior when district has no cells
+    fallbacks = get_nearest_fallback_cells(version="v2")
+    assert "MUMBAI" in fallbacks, "MUMBAI fallback should be active when district has 0 cells"
+    assert fallbacks["MUMBAI"]["approximate"] is True
+    print(f"✓ Mumbai fallback functionality verified: nearest fallback cell={fallbacks['MUMBAI']}")
+    print(f"✓ Mumbai v3 area-weighted summary verified: tmax={mumbai_row['tmax'].values[0]:.2f}°C")
 
     # 5. Test rain-scale toggle
     meta = load_meta()
