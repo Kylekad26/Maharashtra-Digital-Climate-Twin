@@ -1,18 +1,39 @@
-# =====================================================
-# MAP_VIEW.PY — Folium map with 2628 model cells & district boundaries
-# =====================================================
+"""Interactive Folium map view component for district and taluka spatial exploration.
+
+Reads bundle data files:
+- `ui_ready_bundle/maharashtra_districts.geojson`
+- `ui_ready_bundle/data/talukas_assigned.geojson`
+- `ui_ready_bundle/data/cells_v3.geojson`
+- `ui_ready_bundle/data/forecast.npy`
+- `ui_ready_bundle/data/actual.npy`
+- `ui_ready_bundle/data/meta.json`
+Provides `build_folium_map()`, `_build_legend_control()`, `get_fixed_colormap()`,
+and constants `VARIABLE_LABELS`, `MH_BOUNDS`.
+Called by `app.py`.
+"""
+
+# ---- Imports ----
 import copy
-from typing import Dict, Any, Optional
-import folium
+from typing import Any, Dict, Optional
+
 import branca.colormap as cm
 from branca.element import MacroElement
+import folium
 from jinja2 import Template
 import numpy as np
 import pandas as pd
-from shapely.geometry import shape, box, mapping
+from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
 
-from data_loader import load_cells_geojson, load_cell_skill
+from data_loader import (
+    load_actual_data,
+    load_cells_v3_geojson,
+    load_forecast_data,
+    load_meta,
+    load_talukas_geojson,
+)
+
+# ---- Constants ----
 
 VARIABLE_LABELS = {
     "tmax": ("Max temp", "°C"),
@@ -53,12 +74,15 @@ FIXED_LIMITS = {
 }
 
 
-def get_fixed_colormap(variable: str, display_mode: str) -> cm.ColorMap:
+def get_fixed_colormap(variable: str, display_mode: str, apply_rain_scale: bool = False) -> cm.ColorMap:
     """Return fixed linear or diverging colormap depending on variable and display mode."""
     vmin, vmax = FIXED_LIMITS.get(display_mode, FIXED_LIMITS["forecast"]).get(variable, (0.0, 1.0))
+    if variable == "rain" and apply_rain_scale:
+        meta = load_meta()
+        rain_scale_k = float(meta.get("rain_scale_k", 1.164))
+        vmax = vmax * rain_scale_k
 
     if display_mode == "error":
-        # Diverging colormap centered at zero: Blue = underprediction, Red = overprediction
         return cm.LinearColormap(
             colors=["#0571b0", "#92c5de", "#f7f7f7", "#f4a582", "#ca0020"],
             vmin=vmin,
@@ -66,7 +90,6 @@ def get_fixed_colormap(variable: str, display_mode: str) -> cm.ColorMap:
             index=[vmin, vmin / 2, 0.0, vmax / 2, vmax],
         )
     elif "skill" in display_mode:
-        # Purples: Lower MAE is better (light), higher MAE is dark
         return cm.linear.Purples_09.scale(vmin, vmax)
     else:
         if variable == "tmax":
@@ -129,19 +152,95 @@ def _build_legend_control(colormap, label: str, unit: str):
     return element
 
 
+import streamlit as st
+
+@st.cache_data
+def compute_grid_colors(
+    day_idx: int,
+    variable: str,
+    apply_rain_scale: bool = False,
+) -> Dict[str, Any]:
+    """
+    Vectorized computation of 67x91 predicted colors using numpy.
+    Returns:
+      {
+        'color_grid': list of lists (67x91 strings),
+        'fc_grid': 67x91 ndarray,
+        'act_grid': 67x91 ndarray,
+      }
+    """
+    var_idx = {"tmax": 0, "tmin": 1, "rain": 2}[variable]
+    fc_full = np.array(load_forecast_data()[day_idx][var_idx], dtype=float)
+    act_full = np.array(load_actual_data()[day_idx][var_idx], dtype=float)
+
+    if variable == "rain" and apply_rain_scale:
+        meta = load_meta()
+        rain_scale_k = float(meta.get("rain_scale_k", 1.164))
+        fc_full = np.clip(fc_full * rain_scale_k, 0, None)
+
+    colormap = get_fixed_colormap(variable, "forecast", apply_rain_scale=apply_rain_scale)
+    flat_vals = fc_full.ravel()
+
+    colors_flat = [colormap(v) if not np.isnan(v) else "#cccccc" for v in flat_vals]
+    color_grid = [colors_flat[r * 91 : (r + 1) * 91] for r in range(67)]
+
+    return {
+        "color_grid": color_grid,
+        "fc_grid": fc_full,
+        "act_grid": act_full,
+    }
+
+
 def build_folium_map(
     summary_df: pd.DataFrame,
-    geojson: Dict[str, Any],
+    districts_geojson: Dict[str, Any],
     variable: str,
     cells_df: pd.DataFrame,
-    display_mode: str = "Forecast",
-    skill_layer: Optional[str] = None,
+    selected_district: str = "All Maharashtra",
+    scale_mode: str = "Fit to selection",
+    show_cells: bool = False,
+    day_idx: int = 1236,
+    apply_rain_scale: bool = False,
 ) -> folium.Map:
     """
-    Build Folium Map displaying the 2628 model grid cells colored by the active variable/mode,
-    with Maharashtra district boundary outlines overlaid.
+    Build Folium Map designed around district -> taluka drill-down.
+    - Map colours are always the PREDICTED values of the selected variable.
+    - Statewide view (All Maharashtra): 36 district polygons coloured by predicted district mean.
+    - District view: zooms to district, masks everything outside with opaque white polygon,
+      draws only that district's talukas coloured by predicted taluka mean with thick outlines (weight 2).
+    - Click cards: Name, Predicted, Actual.
     """
-    # 1. Base Map
+    base_label, unit = VARIABLE_LABELS[variable]
+
+    # Precompute taluka summary if in district view
+    talukas_raw = load_talukas_geojson()
+    taluka_df = None
+    if selected_district != "All Maharashtra":
+        from district_logic import compute_taluka_summary
+        taluka_df = compute_taluka_summary(cells_df)
+        taluka_df = taluka_df[taluka_df["district"] == selected_district]
+
+    # Determine Colormap
+    if selected_district != "All Maharashtra" and taluka_df is not None and not taluka_df.empty:
+        # Always fit the colour scale to selection in district view
+        t_vals = taluka_df[variable].values
+        vmin = float(np.nanmin(t_vals)) if len(t_vals) > 0 else 0.0
+        vmax = float(np.nanmax(t_vals)) if len(t_vals) > 0 else 1.0
+        if vmax - vmin <= 1e-4:
+            vmax = vmin + 1.0
+        if variable == "tmax":
+            colormap = cm.linear.YlOrRd_09.scale(vmin, vmax)
+        elif variable == "tmin":
+            colormap = cm.linear.PuBu_09.scale(vmin, vmax)
+        else:
+            colormap = cm.linear.Blues_09.scale(vmin, vmax)
+    else:
+        # Fixed per-variable scale for statewide view
+        colormap = get_fixed_colormap(variable, "forecast", apply_rain_scale=apply_rain_scale)
+
+    legend_title = f"Predicted {base_label}"
+
+    # 1. Base Map Setup
     m = folium.Map(
         tiles="OpenStreetMap",
         min_zoom=6,
@@ -150,163 +249,253 @@ def build_folium_map(
         zoomDelta=0.25,
         zoomSnap=0.25,
     )
-    m.fit_bounds(MH_BOUNDS, padding=(5, 5))
 
-    # 2. Outside Maharashtra Mask
-    maharashtra_shape = unary_union(
-        [shape(f["geometry"]).buffer(0) for f in geojson["features"]]
-    )
     world_box = box(-180, -85, 180, 85)
-    mask_shape = world_box.difference(maharashtra_shape)
 
-    folium.GeoJson(
-        mapping(mask_shape),
-        style_function=lambda x: {
-            "fillColor": "#f5f5f5",
-            "fillOpacity": 1.0,
-            "color": "none",
-            "weight": 0,
-        },
-    ).add_to(m)
-
-    # 3. Determine active mode and colormap
-    effective_mode = "forecast"
-    if skill_layer == "Model Skill (MAE)":
-        effective_mode = "skill_model"
-    elif skill_layer == "Persistence Skill (MAE)":
-        effective_mode = "skill_persistence"
-    else:
-        effective_mode = display_mode.lower()
-
-    colormap = get_fixed_colormap(variable, effective_mode)
-    base_label, unit = VARIABLE_LABELS[variable]
-
-    if effective_mode == "error":
-        legend_title = f"Error ({base_label})"
-    elif "skill" in effective_mode:
-        legend_title = f"{base_label} MAE"
-    elif effective_mode == "actual":
-        legend_title = f"Observed {base_label}"
-    else:
-        legend_title = f"Forecast {base_label}"
-
-    # 4. Prepare cell lookup values
-    # cells_df has columns: row, col, lat, lon, district, tmax, tmin, rain, actual_tmax, actual_tmin, actual_rain
-    lookup = {}
-    for _, row in cells_df.iterrows():
-        lookup[(int(row["row"]), int(row["col"]))] = {
-            "tmax": row["tmax"],
-            "tmin": row["tmin"],
-            "rain": row["rain"],
-            "actual_tmax": row["actual_tmax"],
-            "actual_tmin": row["actual_tmin"],
-            "actual_rain": row["actual_rain"],
-            "error_tmax": row["tmax"] - row["actual_tmax"],
-            "error_tmin": row["tmin"] - row["actual_tmin"],
-            "error_rain": row["rain"] - row["actual_rain"],
-        }
-
-    skill_data = load_cell_skill() if "skill" in effective_mode else None
-    var_idx = {"tmax": 0, "tmin": 1, "rain": 2}[variable]
-
-    # 5. Populate cells GeoJSON features
-    base_cells_gj = load_cells_geojson()
-    cells_geojson_data = {
-        "type": "FeatureCollection",
-        "features": copy.deepcopy(base_cells_gj["features"]),
-    }
-
-    for feat in cells_geojson_data["features"]:
-        r = feat["properties"]["row"]
-        c = feat["properties"]["col"]
-        d = feat["properties"]["district"]
-        lat = feat["properties"]["lat"]
-        lon = feat["properties"]["lon"]
-
-        cell_data = lookup.get((r, c))
-        if cell_data:
-            fc_val = cell_data[variable]
-            act_val = cell_data[f"actual_{variable}"]
-            err_val = cell_data[f"error_{variable}"]
-        else:
-            fc_val = act_val = err_val = 0.0
-
-        # Decide color value
-        if effective_mode == "forecast":
-            val_for_color = fc_val
-        elif effective_mode == "actual":
-            val_for_color = act_val
-        elif effective_mode == "error":
-            val_for_color = err_val
-        elif effective_mode == "skill_model":
-            val_for_color = float(skill_data[0, var_idx, r, c])
-        elif effective_mode == "skill_persistence":
-            val_for_color = float(skill_data[1, var_idx, r, c])
-        else:
-            val_for_color = fc_val
-
-        color = colormap(val_for_color) if not np.isnan(val_for_color) else "#cccccc"
-        feat["properties"]["fillColor"] = color
-        feat["properties"]["forecast_str"] = f"{fc_val:.1f} {unit}"
-        feat["properties"]["actual_str"] = f"{act_val:.1f} {unit}"
-        feat["properties"]["error_str"] = f"{err_val:+.1f} {unit}"
-        feat["properties"]["coords_str"] = f"{lat:.1f}°N, {lon:.1f}°E"
-
-    # Add Cell Polygons Layer
-    folium.GeoJson(
-        cells_geojson_data,
-        style_function=lambda x: {
-            "fillColor": x["properties"].get("fillColor", "#cccccc"),
-            "color": "#444444",
-            "weight": 0.5,
-            "fillOpacity": 0.82,
-        },
-        highlight_function=lambda x: {"weight": 2.0, "color": "#111111", "fillOpacity": 0.95},
-        tooltip=folium.GeoJsonTooltip(
-            fields=["district", "coords_str", "forecast_str", "actual_str", "error_str"],
-            aliases=["District:", "Coord:", "Forecast:", "Actual:", "Error:"],
-            localize=True,
-            sticky=True,
-        ),
-    ).add_to(m)
-
-    # 6. Overlay District Outlines
-    for feat in geojson["features"]:
-        d_name = feat["properties"]["district"]
+    if selected_district == "All Maharashtra":
+        maharashtra_shape = unary_union(
+            [shape(f["geometry"]).buffer(0) for f in districts_geojson["features"]]
+        )
+        minx, miny, maxx, maxy = maharashtra_shape.bounds
+        # Fit bounds to exact Maharashtra boundary with padding so Konkan and North are completely visible
+        m.fit_bounds([[miny, minx], [maxy, maxx]], padding=(15, 15))
+        outer_mask = world_box.difference(maharashtra_shape)
         folium.GeoJson(
-            feat,
+            mapping(outer_mask),
             style_function=lambda x: {
-                "fillColor": "none",
+                "fillColor": "#ffffff",
+                "fillOpacity": 1.0,
+                "color": "none",
+                "weight": 0,
+            },
+        ).add_to(m)
+
+        # Statewide view: 36 district polygons colored by area-weighted district mean
+        dist_lookup = {}
+        for _, r in summary_df.iterrows():
+            dist_lookup[r["district"]] = {
+                "forecast": r[variable],
+                "actual": r[f"actual_{variable}"],
+            }
+
+        dist_features = copy.deepcopy(districts_geojson["features"])
+        for feat in dist_features:
+            d_name = feat["properties"]["district"]
+            d_data = dist_lookup.get(d_name, {"forecast": 0.0, "actual": 0.0})
+            val = d_data["forecast"]
+
+            color = colormap(val) if not np.isnan(val) else "#cccccc"
+            feat["properties"]["fillColor"] = color
+            feat["properties"]["name_html"] = f"<b>{d_name.title()}</b>"
+            feat["properties"]["predicted_html"] = f"{d_data['forecast']:.1f} {unit}"
+            feat["properties"]["actual_html"] = f"{d_data['actual']:.1f} {unit}"
+
+        # Popup card for district: Name, Predicted value, Actual value
+        district_popup = folium.GeoJsonPopup(
+            fields=["name_html", "predicted_html", "actual_html"],
+            aliases=["District:", "Predicted:", "Actual:"],
+            localize=True,
+            labels=True,
+            style="font-family:sans-serif;font-size:12px;padding:4px;",
+        )
+
+        folium.GeoJson(
+            {"type": "FeatureCollection", "features": dist_features},
+            style_function=lambda x: {
+                "fillColor": x["properties"].get("fillColor", "#cccccc"),
+                "color": "#222222",
+                "weight": 1.5,
+                "fillOpacity": 0.85,
+            },
+            highlight_function=lambda x: {"weight": 3.0, "color": "#000000", "fillOpacity": 0.95},
+            popup=district_popup,
+        ).add_to(m)
+
+        # District name labels at centroids
+        for feature in districts_geojson["features"]:
+            name = feature["properties"]["district"]
+            centroid = shape(feature["geometry"]).centroid
+            folium.map.Marker(
+                [centroid.y, centroid.x],
+                icon=folium.DivIcon(html=f'''
+                    <div style="font-size:11px; font-weight:700; color:#000000;
+                                text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff,
+                                             -1px 1px 0 #fff, 1px 1px 0 #fff;
+                                white-space:nowrap; pointer-events:none;">
+                        {name.title()}
+                    </div>
+                '''),
+            ).add_to(m)
+
+    else:
+        # District View: find target district polygon
+        target_feat = next(
+            (f for f in districts_geojson["features"] if f["properties"]["district"] == selected_district),
+            None
+        )
+        if target_feat:
+            dist_poly = shape(target_feat["geometry"]).buffer(0)
+            bounds = dist_poly.bounds  # minx, miny, maxx, maxy
+            m.fit_bounds([[bounds[1], bounds[0]], [bounds[3], bounds[2]]], padding=(10, 10))
+
+            # Mask everything outside with opaque white polygon
+            outside_district = world_box.difference(dist_poly)
+            folium.GeoJson(
+                mapping(outside_district),
+                style_function=lambda x: {
+                    "fillColor": "#ffffff",
+                    "fillOpacity": 1.0,
+                    "color": "none",
+                    "weight": 0,
+                },
+            ).add_to(m)
+
+        # Optional underlying model cells
+        if show_cells:
+            grid_cache = compute_grid_colors(
+                day_idx=day_idx,
+                variable=variable,
+                apply_rain_scale=apply_rain_scale,
+            )
+            color_grid = grid_cache["color_grid"]
+
+            base_cells_gj = load_cells_v3_geojson()
+            d_cells = cells_df[cells_df["district"] == selected_district]
+            valid_rc = set(zip(d_cells["row"], d_cells["col"]))
+            cell_feats = []
+            for feat in base_cells_gj["features"]:
+                r = feat["properties"]["row"]
+                c = feat["properties"]["col"]
+                if (r, c) in valid_rc:
+                    feat_copy = copy.deepcopy(feat)
+                    feat_copy["properties"]["fillColor"] = color_grid[r][c]
+                    cell_feats.append(feat_copy)
+
+            if cell_feats:
+                folium.GeoJson(
+                    {"type": "FeatureCollection", "features": cell_feats},
+                    style_function=lambda x: {
+                        "fillColor": x["properties"].get("fillColor", "#cccccc"),
+                        "color": "#666666",
+                        "weight": 0.5,
+                        "fillOpacity": 0.45,
+                    },
+                ).add_to(m)
+
+        # Draw district's talukas
+        t_lookup = {}
+        if taluka_df is not None:
+            for _, r in taluka_df.iterrows():
+                t_lookup[int(r["taluka_id"])] = {
+                    "forecast": r[variable],
+                    "actual": r[f"actual_{variable}"],
+                }
+
+        district_talukas = [
+            copy.deepcopy(f) for f in talukas_raw["features"]
+            if f["properties"].get("current_district") == selected_district
+        ]
+
+        for feat in district_talukas:
+            t_id = feat["properties"].get("taluka_id")
+            t_name = feat["properties"].get("taluka", "Unknown")
+
+            stats = t_lookup.get(t_id, {"forecast": 0.0, "actual": 0.0})
+            fc_val = stats["forecast"]
+            act_val = stats["actual"]
+
+            val_for_color = fc_val
+            color = colormap(val_for_color) if not np.isnan(val_for_color) else "#cccccc"
+
+            feat["properties"]["fillColor"] = color
+            feat["properties"]["taluka_html"] = f"<b>{t_name.title()}</b>"
+            feat["properties"]["district_html"] = selected_district.title()
+            feat["properties"]["predicted_html"] = f"{fc_val:.1f} {unit}"
+            feat["properties"]["actual_html"] = f"{act_val:.1f} {unit}"
+
+        # Taluka click popup card: Name (taluka and district), Predicted value, Actual value
+        taluka_popup = folium.GeoJsonPopup(
+            fields=["taluka_html", "district_html", "predicted_html", "actual_html"],
+            aliases=["Taluka:", "District:", "Predicted:", "Actual:"],
+            localize=True,
+            labels=True,
+            style="font-family:sans-serif;font-size:12px;padding:4px;",
+        )
+
+        folium.GeoJson(
+            {"type": "FeatureCollection", "features": district_talukas},
+            style_function=lambda x: {
+                "fillColor": x["properties"].get("fillColor", "#cccccc"),
                 "color": "#111111",
-                "weight": 2.2,
-                "fillOpacity": 0.0,
+                "weight": 2.0,
+                "fillOpacity": 0.85,
             },
-            highlight_function=lambda x: {
-                "weight": 3.5,
-                "color": "#000000",
-                "fillColor": "#111111",
-                "fillOpacity": 0.1,
-            },
-            tooltip=folium.Tooltip(d_name.title()),
+            highlight_function=lambda x: {"weight": 3.2, "color": "#000000", "fillOpacity": 0.95},
+            popup=taluka_popup,
         ).add_to(m)
 
-    # 7. Add Floating Legend
+        # Permanent labels at representative points for talukas >= 116 km2
+        for feat in district_talukas:
+            area_km2 = float(feat["properties"].get("area_km2", 0.0))
+            if area_km2 >= 116.0:
+                rep_lat = feat["properties"].get("rep_lat")
+                rep_lon = feat["properties"].get("rep_lon")
+                if rep_lat and rep_lon:
+                    t_name = feat["properties"].get("taluka", "").title()
+                    folium.map.Marker(
+                        [rep_lat, rep_lon],
+                        icon=folium.DivIcon(html=f'''
+                            <div style="font-size:11px; font-weight:700; color:#111111;
+                                        text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff,
+                                                     -1px 1px 0 #fff, 1px 1px 0 #fff;
+                                        white-space:nowrap; pointer-events:none;">
+                                {t_name}
+                            </div>
+                        '''),
+                    ).add_to(m)
+
+
+    button_pressed_macro = MacroElement()
+    button_pressed_macro._template = Template("""
+        {% macro script(this, kwargs) %}
+        (function() {
+            var map = {{ this._parent.get_name() }};
+            var activeLayer = null;
+            var originalStyle = null;
+
+            map.on('popupopen', function(e) {
+                var layer = e.popup._source;
+                if (layer && layer.setStyle) {
+                    if (activeLayer && activeLayer.setStyle && originalStyle) {
+                        activeLayer.setStyle(originalStyle);
+                    }
+                    activeLayer = layer;
+                    originalStyle = {
+                        weight: layer.options.weight,
+                        color: layer.options.color,
+                        fillOpacity: layer.options.fillOpacity
+                    };
+                    layer.setStyle({
+                        weight: 3.5,
+                        color: '#000000',
+                        fillOpacity: 0.98
+                    });
+                }
+            });
+
+            map.on('popupclose', function(e) {
+                if (activeLayer && activeLayer.setStyle && originalStyle) {
+                    activeLayer.setStyle(originalStyle);
+                    activeLayer = null;
+                    originalStyle = null;
+                }
+            });
+        })();
+        {% endmacro %}
+    """)
+    m.add_child(button_pressed_macro)
+
+    # Floating Legend
     _build_legend_control(colormap, legend_title, unit).add_to(m)
-
-    # 8. District Name Centroids
-    for feature in geojson["features"]:
-        name = feature["properties"]["district"]
-        centroid = shape(feature["geometry"]).centroid
-        folium.map.Marker(
-            [centroid.y, centroid.x],
-            icon=folium.DivIcon(html=f'''
-                <div style="font-size:11px; font-weight:700; color:#000000;
-                            text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff,
-                                         -1px 1px 0 #fff, 1px 1px 0 #fff;
-                            white-space:nowrap; pointer-events:none;">
-                    {name.title()}
-                </div>
-            '''),
-        ).add_to(m)
 
     return m
