@@ -1,51 +1,60 @@
 # Maharashtra Digital Climate Twin
 
-A next-day weather forecasting system for Maharashtra, India, with an interactive Streamlit dashboard.
-It predicts **maximum temperature, minimum temperature and rainfall** for every 0.1° (~10 km) land cell
-from the previous 7 days of ERA5-Land reanalysis, and lets users explore forecasts by district and
-taluka, run what-if scenarios, and inspect extreme events.
+**Next-day temperature and rainfall forecasts for Maharashtra, with an interactive dashboard.**
 
-Academic project: a Maharashtra pilot of an "AI-powered Digital Twin of India's climate".
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](docs/SETUP.md)
+[![PyTorch](https://img.shields.io/badge/PyTorch-CPU%20inference-ee4c2c)](docs/MODEL.md)
+[![Streamlit](https://img.shields.io/badge/dashboard-Streamlit-ff4b4b)](#the-dashboard)
 
-## Headline results
+A deep-learning system that forecasts **maximum temperature, minimum temperature and rainfall** one day ahead for every
+~10 km grid cell of Maharashtra (5,661 land cells), using only the previous seven days of ERA5-Land reanalysis.
+A Streamlit dashboard lets you explore forecasts by district and taluka, test what-if scenarios and check how well
+extreme heat and heavy rain were caught.
 
-Test period 2022–2025, mean absolute error over the 5,661 land cells (lower is better).
+<!--
+Add screenshots here once taken (save them in docs/images/):
+![Map view](docs/images/map_view.png)
+-->
 
-| Method | tmax (°C) | tmin (°C) | rain (mm) |
+## Results
+
+Held-out test period 2022–2025, mean absolute error over all land cells (lower is better).
+
+| Method | Max temp (°C) | Min temp (°C) | Rain (mm/day) |
 |---|---|---|---|
-| Persistence ("same as yesterday") | 0.899 | 0.667 | 3.075 |
+| Persistence ("same as yesterday") | 0.899 | 0.668 | 3.075 |
 | Single ConvLSTM | 0.834 | 0.634 | 2.759 |
-| 5 averaged ConvLSTMs | 0.800 | 0.589 | 2.714 |
-| Mixed ensemble | 0.769 | 0.556 | 2.553 |
-| **8 averaged ResUNets (temperature)** | **0.687** | **0.506** | 2.395 |
-| **Final system** (ResUNets + wide-domain rain networks) | **0.687** | **0.506** | **2.329** |
+| 8-network ResUNet ensemble | 0.687 | 0.506 | 2.395 |
+| **Final system** (adds wide-domain rain networks) | **0.687** | **0.506** | **2.329** |
 
-The 8 ResUNets beat persistence by 23.6 % (tmax), 24.2 % (tmin) and 22.1 % (rain).
-The full story (five phases, every experiment and its numbers) is in [docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md); a compact table is in
-[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+The final system beats persistence by **23.6 %** (max temperature), **24.2 %** (min temperature) and **24.3 %** (rain),
+with 95 % bootstrap intervals that exclude zero. Heavy-rain detection (≥ 15.5 mm) reaches a critical success index of 0.44
+against 0.34 for persistence. A preliminary 2026 hindcast gives 0.668 / 0.482 / 1.907, but it may change when ERA5-Land is revised.
+The full experiment record is in the [project history](docs/PROJECT_HISTORY.md).
 
-## What is in this repository
+## How it works
 
-| Part | Where | Purpose |
-|---|---|---|
-| Dashboard | `app.py`, `dashboard/` | Streamlit app (four tabs), one folder per tab plus `common/` |
-| Tools and tests | `tools/`, `tests/` | Boundary-asset builder, regression check, bundle smoke test |
-| Models | `model/` | `model_defs.py` (the network definitions used for every checkpoint), `final_system.py` (the final temperature + rain system), `unet_model.py` (standalone training sketch) |
-| Results | `results/` | Saved score files: final scores, baseline tables with confidence intervals, all earlier experiments |
-| Data and training | [docs/TRAINING.md](docs/TRAINING.md), `notebooks/` | How the data was built and the models trained (Google Colab + Earth Engine); the five Colab notebooks, described in [docs/NOTEBOOKS.md](docs/NOTEBOOKS.md) |
-| Docs | `docs/` | Architecture, models, data, experiments, project history, checkpoints, notebooks, setup |
+```
+ERA5-Land (Google Earth Engine)  ->  7-day window of 9 variables  ->  8 ResUNets (temperature)  ->  forecast map
+                                        + SST indices, wider area  ->  8 wide-domain nets (rain, heavy-rain probability)
+```
 
-The trained weights and forecast data (`ui_ready_bundle/`) are **not stored in git** because of their size.
-See [docs/DATA.md](docs/DATA.md) for what the bundle contains and how to obtain it.
+* **Inputs:** tmax, tmin, rain, skin temperature, soil moisture, wind (u, v), dewpoint, pressure; slow variables are
+  expressed as day-of-year anomalies.
+* **Model:** a U-Net that sees the whole state at once and predicts the *change from yesterday*, trained with a Huber loss
+  on rain and averaged over eight random seeds.
+* **Evaluation:** chronological split (train 2000–2018, validation 2019–2021, test 2022–2025); the test set was scored once.
 
-## Dashboard
+Details: [model guide](docs/MODEL.md), [architecture](docs/ARCHITECTURE.md).
 
-| Tab | What it shows |
+## The dashboard
+
+| Tab | What it does |
 |---|---|
-| Map View | District averages of the forecast on an OpenStreetMap base, drill down to taluka level and individual grid cells |
-| What-If | Shift an input (e.g. soil moisture, wind, humidity) and see how the next-day forecast changes |
-| Extreme Events | Counts of very hot days and heavy / very heavy rain days by year and area, and whether the forecast caught them |
-| Results & Models | Verification scores, how the model improved over versions, what worked |
+| **Map View** | Forecast by district, drill down to taluka and single cells; forecast-vs-actual chart and a plain-language "Why this forecast?" |
+| **What-If** | Change an input such as soil moisture or humidity and see how the forecast responds |
+| **Extreme Events** | Very hot days and heavy-rain days by year and area, and whether the forecast caught them |
+| **Results & Models** | Verification scores and how the model improved over versions |
 
 ## Quick start
 
@@ -53,33 +62,37 @@ See [docs/DATA.md](docs/DATA.md) for what the bundle contains and how to obtain 
 git clone https://github.com/Kylekad26/Maharashtra-Digital-Climate-Twin.git
 cd Maharashtra-Digital-Climate-Twin
 python -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
-# place the data bundle as ./ui_ready_bundle/ (see docs/DATA.md)
-streamlit run app.py          # opens http://localhost:8501
+# download the data bundle and unzip it as ./ui_ready_bundle/  (see docs/DATA.md)
+streamlit run app.py
 ```
 
-Full instructions and troubleshooting: [docs/SETUP.md](docs/SETUP.md).
+The trained weights and forecast arrays (about 0.5 GB) are not stored in git; [docs/DATA.md](docs/DATA.md) explains how to get them.
+More help: [setup guide](docs/SETUP.md).
 
-## Method in brief
+## Repository map
 
-* **Data:** ERA5-Land daily aggregates (`ECMWF/ERA5_LAND/DAILY_AGGR`) from Google Earth Engine, 2000-01-01 to 2026-09-24,
-  grid 67 × 91 at 0.1°, 9,764 days. Nothing else (no IMD, no satellite data) goes into the forecast.
-* **Inputs:** 7 days × 9 channels (tmax, tmin, rain, skin temperature, soil moisture, u/v wind, dewpoint, pressure).
-* **Models:** ConvLSTM baseline (121,315 parameters); U-Net and ResUNet (1,945,763 parameters) that see the whole map at once.
-* **Loss:** MSE on temperature plus Huber (δ = 0.5) on rain, masked to land.
-* **Final forecast:** equal-weight average of 8 independently trained ResUNets.
-* **Split:** train 2000–2018, validation 2019–2021, test 2022–2025, 2026 preliminary hindcast.
+| Folder | Contents |
+|---|---|
+| [`dashboard/`](dashboard/) | The Streamlit app, one folder per tab |
+| [`model/`](model/) | Network definitions and the final forecasting system |
+| [`notebooks/`](notebooks/) | The five Google Colab notebooks used to build and evaluate the models |
+| [`results/`](results/) | Saved score files behind every number in the docs |
+| [`tools/`](tools/), [`tests/`](tests/) | Boundary-data builder, regression check, smoke test |
+| [`docs/`](docs/) | All guides, starting from the [documentation index](docs/README.md) |
 
-Details: [docs/MODEL.md](docs/MODEL.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+## Limitations
 
-## Known limitations
+* One-day-ahead only. The first day of a rain event is largely unpredictable from yesterday's weather.
+* Targets are ERA5-Land reanalysis values, not station observations; heavy-rain totals are lower than IMD in the extreme tail,
+  and some July 2026 totals look overstated against gauge reports.
+* The dashboard shows the temperature ResUNet ensemble. The wide-domain rain networks and heavy-rain probabilities are part of
+  the evaluated system but are not connected to the dashboard yet.
+* 2026 figures are a preliminary hindcast and may change when ERA5-Land is revised.
 
-* Forecast is one day ahead only; a single-day rain *onset* is largely unpredictable from yesterday's state.
-* ERA5-Land is a reanalysis, not station data; its July 2026 rain totals look overstated against gauge reports.
-* Live inference in the dashboard (What-If) uses the ResUNet ensemble in `model.pt`. The wide-domain rain networks and heavy-rain
-  probabilities are part of the evaluated system but are not confirmed as wired into the interface.
-* 2026 results are preliminary and may change when ERA5-Land is revised.
+## Data and acknowledgements
 
-## Status
-
-The interface is paused while modelling continues (more models, better rainfall, more variants).
+Contains modified Copernicus Climate Change Service information. ERA5-Land: Muñoz-Sabater et al. (2021), *Earth System Science Data*.
+Sea-surface temperature from NOAA OISST. District and taluka boundaries from public sources (see [docs/DATA.md](docs/DATA.md)).
+Developed as an academic project on AI-based regional climate forecasting.
