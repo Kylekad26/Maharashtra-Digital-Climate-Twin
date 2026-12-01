@@ -30,8 +30,12 @@ ui_ready_bundle/
     meta.json
 ```
 
-The bundle is several hundred MB, so it is kept out of the repository (`.gitignore`). Share it through a GitHub
-Release asset, Git LFS, or Google Drive and put the link here once chosen: **TODO: add download link**.
+The bundle is about 0.5 GB, so it is kept out of the repository (`.gitignore`) and published as a release asset:
+
+**Download:** [`ui_ready_bundle.zip`](https://github.com/Kylekad26/Maharashtra-Digital-Climate-Twin/releases/latest/download/ui_ready_bundle.zip)
+(from the [latest release](https://github.com/Kylekad26/Maharashtra-Digital-Climate-Twin/releases/latest)). Unzip it in the project root.
+
+The trained weights (`model.pt`) live only in the bundle. To build your own bundle instead, see the [rebuild guide](REBUILD.md).
 
 `build_boundary_assets.py` regenerates the GeoJSON cells, masks and overlap tables from the district/taluka
 boundaries.

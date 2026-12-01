@@ -64,11 +64,13 @@ cd Maharashtra-Digital-Climate-Twin
 python -m venv .venv && source .venv/bin/activate
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
-# download the data bundle and unzip it as ./ui_ready_bundle/  (see docs/DATA.md)
+curl -L -o ui_ready_bundle.zip https://github.com/Kylekad26/Maharashtra-Digital-Climate-Twin/releases/latest/download/ui_ready_bundle.zip
+unzip ui_ready_bundle.zip       # creates ./ui_ready_bundle/
 streamlit run app.py
 ```
 
-The trained weights and forecast arrays (about 0.5 GB) are not stored in git; [docs/DATA.md](docs/DATA.md) explains how to get them.
+The trained weights and forecast arrays (about 0.5 GB) are not stored in git; they are attached to the [latest release](https://github.com/Kylekad26/Maharashtra-Digital-Climate-Twin/releases/latest).
+Prefer to build everything yourself? See the [rebuild guide](docs/REBUILD.md) (Earth Engine account and a GPU needed; results will be close to, but not identical with, the published ones).
 More help: [setup guide](docs/SETUP.md).
 
 ## Repository map

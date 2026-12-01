@@ -44,4 +44,4 @@ Colab used Python 3.13 and PyTorch 2.11; the local app uses Python 3.14.
 
 ## Notebooks
 
-**TODO:** add the Colab notebooks under `notebooks/` (export, cube building, training, evaluation).
+The Colab notebooks are in [`notebooks/`](../notebooks/) and described in the [notebook guide](NOTEBOOKS.md). For the end-to-end route without the prebuilt bundle, see the [rebuild guide](REBUILD.md).

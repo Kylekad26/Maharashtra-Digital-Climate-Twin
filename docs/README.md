@@ -4,6 +4,7 @@
 | Guide | Read it to |
 |---|---|
 | [Setup guide](SETUP.md) | install the project and run the dashboard |
+| [Rebuild guide](REBUILD.md) | build the data and models yourself instead of downloading the bundle |
 | [Data guide](DATA.md) | understand the data, the bundle you need to download, and the Google Drive layout |
 
 ## Understand the system
