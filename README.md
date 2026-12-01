@@ -2,7 +2,7 @@
 
 **Next-day temperature and rainfall forecasts for Maharashtra, with an interactive dashboard.**
 
-[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](docs/SETUP.md)
+[![Python](https://img.shields.io/badge/python-3.14%20tested-blue)](docs/SETUP.md)
 [![PyTorch](https://img.shields.io/badge/PyTorch-CPU%20inference-ee4c2c)](docs/MODEL.md)
 [![Streamlit](https://img.shields.io/badge/dashboard-Streamlit-ff4b4b)](#the-dashboard)
 
