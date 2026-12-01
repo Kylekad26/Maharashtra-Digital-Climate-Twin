@@ -1,5 +1,7 @@
 # Experiment log
 
+This page is the compact table version. The full narrative, including the IMD-based first phase and the rain-network and wide-domain experiments, is in [PROJECT_HISTORY.md](PROJECT_HISTORY.md).
+
 All numbers are from the training logs. "val" = validation 2019–2021 (loss on the normalised scale, lower is better);
 "test" = 2022–2025 MAE in physical units. Differences between seeds are around ±0.002 in validation loss.
 
@@ -7,7 +9,7 @@ All numbers are from the training logs. "val" = validation 2019–2021 (loss on 
 
 | System | tmax °C | tmin °C | rain mm | gain vs persistence (tmax / tmin / rain) |
 |---|---|---|---|---|
-| Persistence | 0.899 | 0.667 | 3.075 | – |
+| Persistence | 0.899 | 0.668 | 3.075 | – |
 | Simple trend | – | – | – | 3.4 / 2.6 / 3.7 % |
 | Single ConvLSTM | 0.834 | 0.634 | 2.759 | 7.3 / 5.0 / 10.3 % |
 | 5 ConvLSTMs averaged | 0.800 | 0.589 | 2.714 | 11.0 / 11.8 / 11.7 % |
@@ -49,13 +51,13 @@ All numbers are from the training logs. "val" = validation 2019–2021 (loss on 
 
 | Variant | Huber δ | Rain val MAE (mm) |
 |---|---|---|
-| ctl | MSE (squared error) | see note |
+| ctl | squared error, temperature-weighted (control; val loss 0.204 on a different scale) | – |
 | d25 | 0.25 | 2.375 |
 | hub (adopted) | 0.5 | 2.397 |
 | d100 | 1.0 | 2.454 |
 
-Huber vs MSE gave about 9–11 % on temperature and about 8 % on rain (2 seeds). The choice of δ barely matters.
-*Note: confirm in the code whether `ctl` is the squared-error control or δ = 0.5; saved logs label it "MSE, 2/3 weights".*
+Validation, two networks each: Huber (δ = 0.5, 2:1 temperature weights) 0.728 / 0.517 / 2.397; squared error with the same weights 0.832 / 0.575 / 2.532; squared error with equal weights 0.825 / 0.571 / 2.571. So Huber is about 10–13 % better for temperature and 5–7 % for rain. The choice of δ barely matters.
+`ctl` is the squared-error control (confirmed from the figure code in the notebooks and the saved run label), not δ = 0.5.
 
 ## 5. What did not help
 

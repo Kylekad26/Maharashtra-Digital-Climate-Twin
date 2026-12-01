@@ -21,7 +21,7 @@ Test period 2022–2025, mean absolute error over the 5,661 land cells (lower is
 | **Final system** (ResUNets + wide-domain rain networks) | **0.687** | **0.506** | **2.329** |
 
 The 8 ResUNets beat persistence by 23.6 % (tmax), 24.2 % (tmin) and 22.1 % (rain).
-The full experiment log, with every variant that did and did not help, is in
+The full story (five phases, every experiment and its numbers) is in [docs/PROJECT_HISTORY.md](docs/PROJECT_HISTORY.md); a compact table is in
 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
 
 ## What is in this repository
@@ -29,9 +29,10 @@ The full experiment log, with every variant that did and did not help, is in
 | Part | Where | Purpose |
 |---|---|---|
 | Dashboard | `app.py` and `*_view.py`, `*_logic.py`, `*_map.py` | Streamlit app (four tabs) |
-| Models | `model/unet_model.py` | Standalone U-Net / ResUNet, loss, training loop, ensemble loading |
-| Data and training | [docs/TRAINING.md](docs/TRAINING.md) | How the data was built and the models trained (Google Colab + Earth Engine) |
-| Docs | `docs/` | Architecture, model, data, experiments, setup |
+| Models | `model/` | `model_defs.py` (the network definitions used for every checkpoint), `final_system.py` (the final temperature + rain system), `unet_model.py` (standalone training sketch) |
+| Results | `results/` | Saved score files: final scores, baseline tables with confidence intervals, all earlier experiments |
+| Data and training | [docs/TRAINING.md](docs/TRAINING.md), `notebooks/` | How the data was built and the models trained (Google Colab + Earth Engine); the five Colab notebooks, described in [docs/NOTEBOOKS.md](docs/NOTEBOOKS.md) |
+| Docs | `docs/` | Architecture, models, data, experiments, project history, checkpoints, notebooks, setup |
 
 The trained weights and forecast data (`ui_ready_bundle/`) are **not stored in git** because of their size.
 See [docs/DATA.md](docs/DATA.md) for what the bundle contains and how to obtain it.
@@ -68,7 +69,7 @@ Full instructions and troubleshooting: [docs/SETUP.md](docs/SETUP.md).
 * **Final forecast:** equal-weight average of 8 independently trained ResUNets.
 * **Split:** train 2000–2018, validation 2019–2021, test 2022–2025, 2026 preliminary hindcast.
 
-Details: [docs/MODEL.md](docs/MODEL.md), [docs/MODEL_VARIANTS.md](docs/MODEL_VARIANTS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Details: [docs/MODEL.md](docs/MODEL.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Known limitations
 

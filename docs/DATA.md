@@ -36,6 +36,32 @@ Release asset, Git LFS, or Google Drive and put the link here once chosen: **TOD
 `build_boundary_assets.py` regenerates the GeoJSON cells, masks and overlap tables from the district/taluka
 boundaries.
 
+## Google Drive layout (as of this project)
+
+```
+MyDrive/
+  ERA5_01deg/                 cubes, statistics, checkpoints, bundles
+    cube9_f16.npy (1.07 GB)   normalised model inputs [9764, 9, 67, 91], float16
+    era5_input_cube.npy       raw inputs (6 variables) [9764, 6, 67, 91]
+    era5_target_cube.npy      raw targets (tmax, tmin, rain) [9764, 3, 67, 91]
+    flux_f16.npy, terrain_z.npy, phys_clim.npz   heat-flux and terrain inputs (not used in the final system)
+    clim.npz, stats.json, grid.json, dates.npy, land_mask.npy, model_defs.py
+    scores/                   all_scores.json, baselines.json
+    ckpt/                     169 checkpoint and score files (see CHECKPOINTS.md)
+    extra/                    sst_idx.npy (3 SST indices), SST and CDS/ARCO downloads (cape, tcwv), offshore indices
+    final_bundle/             first final system (rain blended 50/50)
+    final_bundle_v2/          final system (8 temperature + 8 wide rain networks)
+    figures/                  the four report figures and captions
+  ERA5_wide/, ERA5_wide_cube/ wide-domain GeoTIFF exports and the 120x140 cube (1.97 GB)
+  ERA5_01deg_Inputs, ERA5_01deg_extra, ERA5_offshore(2)   raw Earth Engine exports
+  ERA5_Climate_Twin(_Extra, _Physics), Climate_Twin_SST/NDVI/Terrain   phase-1 inputs (0.25 degree)
+  Dataset for Digital Twin/   IMD data and phase-1 windows and models
+  ui_ready_bundle_v2/         the dashboard bundle (0.5 GB)
+  _archive/                   old checkpoints and 0.25 degree folders moved out of the way
+```
+
+Everything in `ERA5_01deg/` can be rebuilt from the Earth Engine exports described in [TRAINING.md](TRAINING.md). The cubes are 100 MB to 2 GB each, so they stay on Drive.
+
 ## Regenerating the data
 
 See [TRAINING.md](TRAINING.md): Earth Engine exports GeoTIFFs of the nine variables, which are stacked into cubes and
