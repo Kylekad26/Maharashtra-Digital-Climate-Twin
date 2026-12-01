@@ -1,16 +1,21 @@
-# =====================================================
-# STYLES.PY — Custom CSS injection
-# =====================================================
+"""Global custom CSS injection for the dashboard application.
+
+Reads no bundle data files directly.
+Provides `inject_custom_css()` which injects custom styling for typography,
+header chrome, sidebar panels, mode switcher, map containers, and modal dialogs.
+Called by `app.py` at the very beginning of UI rendering.
+"""
+
+# ---- Imports ----
 import streamlit as st
 
 
-def inject_custom_css():
-    """
-    Inject minimal, safe global CSS.
-    Rules:
-     - No data-testid selectors (unreliable across Streamlit versions).
-     - No hiding / resizing the native Streamlit header.
-     - Theme colours come from config.toml; only supplementary layout CSS here.
+# ---- Rendering ----
+def inject_custom_css() -> None:
+    """Inject minimal, safe global CSS into the Streamlit app.
+
+    Applies cream palette background (#F5F1E8), typography scale, flush layout margins,
+    sidebar card borders, custom dialog width/height constraints, and map iframe sizing.
     """
     st.markdown("""
 <style>
@@ -23,16 +28,28 @@ html, body, .stApp, [class*="css"] {
 /* ── Page chrome & Hide Deploy button ── */
 #MainMenu {visibility: hidden;}
 footer {visibility: hidden;}
-.stDeployButton, [data-testid="stAppDeployButton"], [data-testid="stToolbar"] {
+.stDeployButton, [data-testid="stAppDeployButton"] {
     display: none !important;
 }
 
-/* Make the native header fully transparent so it never covers the map card.
-   This leaves the collapse/expand toggle button floating above the content. */
+/* Ensure the native header and toolbar are positioned cleanly without blocking content,
+   while keeping the expand/collapse sidebar button fully visible and clickable */
 [data-testid="stHeader"] {
     background: transparent !important;
+    z-index: 1000001 !important;
 }
-/* Ensure the toggle button itself (if inside header) looks clean and clickable */
+[data-testid="stToolbar"] {
+    background: transparent !important;
+}
+[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapseButton"] {
+    visibility: visible !important;
+    display: inline-flex !important;
+    background: #F5F1E8 !important;
+    border: 1.5px solid #111111 !important;
+    border-radius: 8px !important;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.15) !important;
+    color: #111111 !important;
+}
 [data-testid="stHeader"] button {
     background: #F5F1E8 !important;
     border: 1px solid rgba(17, 17, 17, 0.8) !important;
@@ -110,9 +127,17 @@ div:has(> iframe) > iframe {
     margin-bottom: 12px !important;
 }
 
-/* Reset margin for stVerticalBlock inside the wrapper so padding looks even */
+/* ── Reset margin for stVerticalBlock inside the wrapper so padding looks even ── */
 [data-testid="stSidebar"] [data-testid="stVerticalBlockBorderWrapper"] > div {
     padding: 12px !important;
+}
+
+/* ── Custom Dialog Styling ── */
+div[data-testid="stDialog"] > div {
+    max-width: min(1100px, 90vw) !important;
+    width: min(1100px, 90vw) !important;
+    max-height: 85vh !important;
+    overflow-y: auto !important;
 }
 </style>
 """, unsafe_allow_html=True)

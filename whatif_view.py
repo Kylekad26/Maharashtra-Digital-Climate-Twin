@@ -1,99 +1,131 @@
+"""UI view component for the What-If Simulator tab.
+
+Reads bundle data files indirectly via `whatif_logic`, `whatif_map`, and `data_loader`.
+Provides `render_whatif_view()`.
+Called by `app.py`.
+"""
+
+# ---- Imports ----
 import streamlit as st
-import numpy as np
-import pandas as pd
 from streamlit_folium import st_folium
-from data_loader import get_model, load_year_data, load_geojson
-from whatif_logic import CHANNEL_MAP, CHANNEL_DISPLAY, WHATIF_ELIGIBLE_CHANNELS, run_whatif
-from whatif_map import build_whatif_map
-from district_logic import build_grid_assignment, district_summary
 
-from datetime import date, timedelta
+from data_loader import load_geojson
+from whatif_logic import format_sentence, run_whatif_scenario
+from whatif_map import build_whatif_folium_map
 
-def render_whatif_view():
-    model = get_model()
-    
-    overall_min = date(2022, 1, 1) + timedelta(days=7)
-    overall_max = date(2025, 12, 25)
-    
-    with st.sidebar:
-        with st.container(border=True):
-            st.subheader("What-If Controls")
-            
-            selected_date = st.date_input(
-                "Select Date",
-                value=date(2025, 5, 21),
-                min_value=overall_min,
-                max_value=overall_max,
-            )
-            
-            col1, col2 = st.columns([0.85, 0.15], vertical_alignment="bottom")
-            with col1:
-                channel_idx = st.selectbox(
-                    "Select Channel to Perturb", 
-                    options=WHATIF_ELIGIBLE_CHANNELS,
-                    format_func=lambda x: CHANNEL_DISPLAY[x]["label"]
+
+# ---- Rendering ----
+
+
+def render_whatif_view(
+    sample_index: int,
+    viewing_variable: str,
+    apply_rain_scale: bool,
+):
+    """
+    Renders the What-If scenario view.
+    Reuses Map View renderer layout: 75% map, 25% control panel.
+    Right panel:
+      1. Region box (Region selectbox + Load button in st.form)
+      2. Show model cells toggle (district view only)
+      3. Scenario box (What changes radio, Amount selectbox, Applies to radio, plain-language sentence)
+    Scenario changes update immediately (no Load button needed) and without page reload or white flash.
+    """
+    geojson = load_geojson()
+    meta_districts = [f["properties"]["district"] for f in geojson["features"]]
+    meta_districts = sorted(list(set(meta_districts)))
+    region_options = ["All Maharashtra"] + meta_districts
+
+    if "whatif_loaded_district" not in st.session_state:
+        st.session_state.whatif_loaded_district = "All Maharashtra"
+    if "whatif_show_cells" not in st.session_state:
+        st.session_state.whatif_show_cells = False
+
+    @st.fragment
+    def render_whatif_map_and_panel():
+        map_col, right_col = st.columns([0.75, 0.25])
+
+        with right_col:
+            # Scenario box (only scenario on the right side, updates immediately on change)
+            with st.container(border=True):
+                st.subheader("Scenario")
+                what_changes_label = st.radio(
+                    "What changes?",
+                    options=[
+                        "Yesterday's high temperature",
+                        "Yesterday's low temperature",
+                        "Yesterday's rainfall",
+                    ],
+                    key="whatif_what_changes",
                 )
-            with col2:
-                with st.popover("ⓘ"):
-                    st.markdown(f"**{CHANNEL_DISPLAY[channel_idx]['label']}**")
-                    st.write(CHANNEL_DISPLAY[channel_idx]["help"])
-            
-            delta_options = {
-                "Much Lower": -1.5,
-                "Lower": -0.75,
-                "No Change": 0.0,
-                "Higher": 0.75,
-                "Much Higher": 1.5
-            }
-            
-            delta_label = st.select_slider(
-                "How Much Change?",
-                options=list(delta_options.keys()),
-                value="Higher"
+                scenario_var = {
+                    "Yesterday's high temperature": "tmax",
+                    "Yesterday's low temperature": "tmin",
+                    "Yesterday's rainfall": "rain",
+                }[what_changes_label]
+
+                if scenario_var in ["tmax", "tmin"]:
+                    temp_options = [2.0, 1.0, -1.0, -2.0]
+                    amount = st.selectbox(
+                        "Amount",
+                        options=temp_options,
+                        index=0,  # default +2 °C
+                        format_func=lambda x: f"{x:+.0f} °C",
+                        key="whatif_temp_amount_select",
+                    )
+                else:
+                    rain_options = [10.0, 5.0, -5.0, -10.0]
+                    amount = st.selectbox(
+                        "Amount",
+                        options=rain_options,
+                        index=1,  # default +5 mm
+                        format_func=lambda x: f"{x:+.0f} mm",
+                        key="whatif_rain_amount_select",
+                    )
+
+                scope = st.radio(
+                    "Applies to",
+                    options=["Yesterday only", "The last 7 days"],
+                    index=0,
+                    key="whatif_scope",
+                )
+
+                # Compute scenario result (cached)
+                result = run_whatif_scenario(
+                    day_idx=sample_index,
+                    scenario_var=scenario_var,
+                    amount=amount,
+                    scope=scope,
+                    apply_rain_scale=apply_rain_scale,
+                )
+
+                # Plain-language sentence directly under the scenario controls
+                sentence = format_sentence(
+                    scenario_var=scenario_var,
+                    amount=amount,
+                    scope=scope,
+                    statewide_delta=result["statewide_delta"][scenario_var],
+                )
+                st.markdown(f"*{sentence}*")
+
+                with st.popover("Help"):
+                    st.write("This shows how the forecast reacts to a different yesterday. It is not a prediction of real weather.")
+
+        with map_col:
+            m = build_whatif_folium_map(
+                scenario_result=result,
+                districts_geojson=geojson,
+                variable=viewing_variable,
+                selected_district=st.session_state.whatif_loaded_district,
+                show_cells=st.session_state.whatif_show_cells,
             )
-            delta = delta_options[delta_label]
-            st.caption("This shows how far above or below the normal range for that week we're testing — not a real-world unit like °C or mm.")
-            
-            run_pressed = st.button("Run Scenario", type="primary", width="stretch")
-            
-        with st.container(border=True):
-            var_to_view = st.radio("View Delta For", ["tmax", "tmin", "rain"], horizontal=True, format_func=lambda x: x.upper())
-    
-    year = selected_date.year
-    x_data, y_data, mask_data = load_year_data(year)
-    
-    year_start = date(year, 1, 1) + timedelta(days=7)
-    sample_index = (selected_date - year_start).days
-    sample_index = max(0, min(sample_index, len(x_data) - 1))
-    
-    X_sample = x_data[sample_index]
-    
-    if run_pressed:
-        with st.spinner("Running scenario — this can take a few seconds..."):
-            result = run_whatif(model, X_sample, channel_idx, delta)
-            st.session_state.whatif_result = result
-            
-    if "whatif_result" in st.session_state:
-        st.write("### Scenario Results Map")
-        
-        geojson = load_geojson()
-        grid_assignment = build_grid_assignment(geojson)
-        mask = np.asarray(mask_data[sample_index])
-        
-        baseline_summary, cells_df = district_summary(st.session_state.whatif_result["baseline"], mask, grid_assignment, actual=y_data[sample_index])
-        scenario_summary, _ = district_summary(st.session_state.whatif_result["scenario"], mask, grid_assignment)
-        
-        with st.spinner("Drawing the map..."):
-            m = build_whatif_map(cells_df, st.session_state.whatif_result["delta"], var_to_view, geojson)
-            st_folium(m, width="stretch", height=720, key="whatif_map", returned_objects=[])
-            
-        st.write("### District Averages")
-        res_df = pd.DataFrame({
-            "District": baseline_summary["district"],
-            "Baseline Prediction": baseline_summary[var_to_view],
-            "Scenario Prediction": scenario_summary[var_to_view],
-            "Actually Observed": baseline_summary[f"actual_{var_to_view}"]
-        })
-        st.dataframe(res_df, hide_index=True, width="stretch")
-    else:
-        st.info("Set your parameters in the sidebar and click 'Run Scenario' to see results.")
+            st_folium(
+                m,
+                width="stretch",
+                height=720,
+                key="whatif_main_map",
+                returned_objects=[],
+            )
+
+    render_whatif_map_and_panel()
+
