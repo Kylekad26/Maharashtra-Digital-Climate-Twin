@@ -211,7 +211,7 @@ with st.sidebar:
             st.subheader("Results")
             res_view = st.radio(
                 "View",
-                options=["Scores", "How it improved", "What worked"],
+                options=["Scores", "How it improved"],
                 index=0,
                 key="results_view_select",
             )

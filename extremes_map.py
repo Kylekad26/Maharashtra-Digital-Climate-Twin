@@ -7,7 +7,7 @@ Provides `build_extremes_folium_map()`.
 Called by `extremes_view.py`.
 """
 
-# ---- Imports ----
+import copy
 from typing import Any, Dict
 
 import branca.colormap as cm
@@ -18,7 +18,7 @@ from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
 
 from data_loader import load_talukas_geojson
-from map_view import _build_legend_control
+from map_view import MH_BOUNDS, _build_legend_control
 
 
 # ---- Rendering ----
@@ -70,44 +70,61 @@ def build_extremes_folium_map(
             mapping(outer_mask),
             style_function=lambda x: {
                 "fillColor": "#ffffff",
-                "color": "#ffffff",
+                "fillOpacity": 1.0,
+                "color": "none",
                 "weight": 0,
-                "fillOpacity": 0.85,
             },
             interactive=False,
         ).add_to(m)
 
-        for feat in districts_geojson["features"]:
+        dist_features = copy.deepcopy(districts_geojson["features"])
+        for feat in dist_features:
             d_name = feat["properties"]["district"]
             count = counts_dict.get(d_name, 0)
+            fill_col = "#e5e7eb" if all_zero else colormap(count)
+            feat["properties"]["fillColor"] = fill_col
+            feat["properties"]["name_html"] = f"<b>{d_name.title()}</b>"
+            feat["properties"]["count_html"] = f"{count} days"
 
-            if all_zero:
-                fill_col = "#e5e7eb"
-            else:
-                fill_col = colormap(count)
+        district_popup = folium.GeoJsonPopup(
+            fields=["name_html", "count_html"],
+            aliases=["District:", "Event days:"],
+            localize=True,
+            labels=True,
+            style="font-family:sans-serif;font-size:12px;padding:4px;",
+        )
 
-            card_html = f"""
-            <div style="font-family:-apple-system,BlinkMacSystemFont,sans-serif; padding:4px 8px; min-width:130px;">
-                <div style="font-size:13px; font-weight:700; color:#111;">{d_name.title()}</div>
-                <div style="font-size:12px; color:#4b5563; margin-top:2px;">{count} days</div>
-            </div>
-            """
+        folium.GeoJson(
+            {"type": "FeatureCollection", "features": dist_features},
+            style_function=lambda x: {
+                "fillColor": x["properties"].get("fillColor", "#cccccc"),
+                "color": "#222222",
+                "weight": 1.5,
+                "fillOpacity": 0.85,
+            },
+            highlight_function=lambda x: {"weight": 3.0, "color": "#000000", "fillOpacity": 0.95},
+            popup=district_popup,
+            tooltip=folium.GeoJsonTooltip(
+                fields=["district", "count_html"],
+                aliases=["District:", "Days:"],
+                style="font-family:sans-serif;font-size:12px;",
+            ),
+        ).add_to(m)
 
-            folium.GeoJson(
-                feat,
-                style_function=lambda x, fc=fill_col: {
-                    "fillColor": fc,
-                    "color": "#111111",
-                    "weight": 1.5,
-                    "fillOpacity": 0.75,
-                },
-                highlight_function=lambda x: {
-                    "weight": 3.0,
-                    "color": "#000000",
-                    "fillOpacity": 0.95,
-                },
-                tooltip=folium.Tooltip(f"{d_name.title()}: {count} days"),
-                popup=folium.Popup(card_html, max_width=250),
+        # District name labels at centroids
+        for feature in districts_geojson["features"]:
+            name = feature["properties"]["district"]
+            centroid = shape(feature["geometry"]).centroid
+            folium.map.Marker(
+                [centroid.y, centroid.x],
+                icon=folium.DivIcon(html=f'''
+                    <div style="font-size:11px; font-weight:700; color:#000000;
+                                text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff,
+                                             -1px 1px 0 #fff, 1px 1px 0 #fff;
+                                white-space:nowrap; pointer-events:none;">
+                        {name.title()}
+                    </div>
+                '''),
             ).add_to(m)
 
     else:

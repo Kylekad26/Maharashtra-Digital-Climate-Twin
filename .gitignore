@@ -1,9 +1,17 @@
 __pycache__/
 *.pyc
-*.pyo
 .venv/
 venv/
 .env
-*.html
-ui_ready_bundle/
 .DS_Store
+*.html
+# large data / weights: distribute separately (see docs/DATA.md)
+ui_ready_bundle/
+old bundle/
+cds_files/
+*.pt
+*.npy
+*.npz
+
+data/
+regression_current.txt
