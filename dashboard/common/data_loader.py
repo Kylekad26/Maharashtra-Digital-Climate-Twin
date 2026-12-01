@@ -31,7 +31,7 @@ import streamlit as st
 from ui_ready_bundle.model_inference import load_model
 
 # ---- Constants ----
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[2]   # repository root
 BUNDLE = ROOT / "ui_ready_bundle"
 DATA = BUNDLE / "data"
 

@@ -26,7 +26,7 @@ import pandas as pd
 from shapely.geometry import shape
 import streamlit as st
 
-from data_loader import (
+from dashboard.common.data_loader import (
     load_actual_data,
     load_cell_district_overlap,
     load_cell_taluka_overlap,

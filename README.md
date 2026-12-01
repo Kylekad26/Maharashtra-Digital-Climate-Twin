@@ -28,7 +28,8 @@ The full story (five phases, every experiment and its numbers) is in [docs/PROJE
 
 | Part | Where | Purpose |
 |---|---|---|
-| Dashboard | `app.py` and `*_view.py`, `*_logic.py`, `*_map.py` | Streamlit app (four tabs) |
+| Dashboard | `app.py`, `dashboard/` | Streamlit app (four tabs), one folder per tab plus `common/` |
+| Tools and tests | `tools/`, `tests/` | Boundary-asset builder, regression check, bundle smoke test |
 | Models | `model/` | `model_defs.py` (the network definitions used for every checkpoint), `final_system.py` (the final temperature + rain system), `unet_model.py` (standalone training sketch) |
 | Results | `results/` | Saved score files: final scores, baseline tables with confidence intervals, all earlier experiments |
 | Data and training | [docs/TRAINING.md](docs/TRAINING.md), `notebooks/` | How the data was built and the models trained (Google Colab + Earth Engine); the five Colab notebooks, described in [docs/NOTEBOOKS.md](docs/NOTEBOOKS.md) |

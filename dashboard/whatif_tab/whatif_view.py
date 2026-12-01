@@ -9,9 +9,9 @@ Called by `app.py`.
 import streamlit as st
 from streamlit_folium import st_folium
 
-from data_loader import load_geojson
-from whatif_logic import format_sentence, run_whatif_scenario
-from whatif_map import build_whatif_folium_map
+from dashboard.common.data_loader import load_geojson
+from dashboard.whatif_tab.whatif_logic import format_sentence, run_whatif_scenario
+from dashboard.whatif_tab.whatif_map import build_whatif_folium_map
 
 
 # ---- Rendering ----

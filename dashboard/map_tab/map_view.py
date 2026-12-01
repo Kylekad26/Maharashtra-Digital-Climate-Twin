@@ -25,7 +25,7 @@ import pandas as pd
 from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
 
-from data_loader import (
+from dashboard.common.data_loader import (
     load_actual_data,
     load_cells_v3_geojson,
     load_forecast_data,
@@ -216,7 +216,7 @@ def build_folium_map(
     talukas_raw = load_talukas_geojson()
     taluka_df = None
     if selected_district != "All Maharashtra":
-        from district_logic import compute_taluka_summary
+        from dashboard.common.district_logic import compute_taluka_summary
         taluka_df = compute_taluka_summary(cells_df)
         taluka_df = taluka_df[taluka_df["district"] == selected_district]
 

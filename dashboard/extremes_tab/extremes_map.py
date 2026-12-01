@@ -17,8 +17,8 @@ from jinja2 import Template
 from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
 
-from data_loader import load_talukas_geojson
-from map_view import MH_BOUNDS, _build_legend_control
+from dashboard.common.data_loader import load_talukas_geojson
+from dashboard.map_tab.map_view import MH_BOUNDS, _build_legend_control
 
 
 # ---- Rendering ----

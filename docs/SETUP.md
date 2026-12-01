@@ -38,10 +38,12 @@ Open http://localhost:8501.
 ## Offline check
 
 ```bash
-python test_bundle_smoke.py
+python -m tests.test_bundle_smoke
 ```
 
-Verifies that the bundle loads and districts aggregate correctly without starting Streamlit.
+Verifies that the bundle loads and districts aggregate correctly without starting Streamlit. Run it from the repository root.
+
+To check that nothing changed in the app's numbers after an edit, run `python -m tools.verify_regression`; it compares the output of `tools/regression_check.py` with `tools/regression_baseline.txt`.
 
 ## Troubleshooting
 

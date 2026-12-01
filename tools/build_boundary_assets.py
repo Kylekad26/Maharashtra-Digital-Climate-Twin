@@ -15,6 +15,9 @@ Offline script (no Streamlit) to build boundary assets matching Maharashtra stat
     - ui_ready_bundle/data/cell_district_overlap.csv (row, col, district, area_fraction in that district)
 - Prints: cell count before and after, share of state area not covered by any cell, and confirms no cell is outside the state.
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))  # allow running this file directly
 
 import json
 import argparse
@@ -24,7 +27,7 @@ import pandas as pd
 from shapely.geometry import shape, box, mapping
 from shapely.ops import unary_union
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[1]   # repository root
 BUNDLE = ROOT / "ui_ready_bundle"
 DATA_DIR = BUNDLE / "data"
 

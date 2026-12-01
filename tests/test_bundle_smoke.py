@@ -4,10 +4,13 @@
 Smoke test for Maharashtra Digital Twin bundle v2 migration.
 No Streamlit dependencies invoked.
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))  # allow running this file directly
 from datetime import date
 import numpy as np
 
-from district_logic import (
+from dashboard.common.district_logic import (
     date_to_index,
     index_to_date,
     build_grid_assignment,
@@ -16,7 +19,7 @@ from district_logic import (
     FIRST_DATE,
     LAST_DATE,
 )
-from data_loader import (
+from dashboard.common.data_loader import (
     load_forecast_data,
     load_cube9_ui,
     load_meta,

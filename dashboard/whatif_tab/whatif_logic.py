@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from data_loader import (
+from dashboard.common.data_loader import (
     get_model,
     load_cell_district_overlap,
     load_cell_taluka_overlap,
@@ -30,11 +30,11 @@ from data_loader import (
     load_meta,
     load_talukas_geojson,
 )
-from district_logic import build_grid_assignment
+from dashboard.common.district_logic import build_grid_assignment
 from ui_ready_bundle.model_inference import predict
 
 # ---- Constants ----
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[2]   # repository root
 BUNDLE = ROOT / "ui_ready_bundle"
 
 VAR_NAMES = {

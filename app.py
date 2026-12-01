@@ -12,7 +12,7 @@ import numpy as np
 import streamlit as st
 from streamlit_folium import st_folium
 
-from data_loader import (
+from dashboard.common.data_loader import (
     load_cell_district_overlap,
     load_cell_taluka_overlap,
     load_cells_v3_geojson,
@@ -22,15 +22,15 @@ from data_loader import (
     load_meta,
     load_talukas_geojson,
 )
-from district_logic import (
+from dashboard.common.district_logic import (
     FIRST_DATE,
     LAST_DATE,
     VARIABLES,
     date_to_index,
     district_summary,
 )
-from map_view import build_folium_map
-from styles import inject_custom_css
+from dashboard.map_tab.map_view import build_folium_map
+from dashboard.common.styles import inject_custom_css
 
 # ---- Page config ----
 st.set_page_config(
@@ -355,7 +355,7 @@ if st.session_state.mode == "map":
                 @st.dialog("Why this forecast?", width="large")
                 def show_explain_dialog():
                     with st.spinner("Analyzing forecast..."):
-                        from explain_text import render_explain_dialog
+                        from dashboard.map_tab.explain_text import render_explain_dialog
                         render_explain_dialog(
                             date_val=selected_date,
                             variable=variable,
@@ -405,7 +405,7 @@ if st.session_state.mode == "map":
         # Isolated chart section below the map, rendered immediately when toggle is active
         if st.session_state.get("toggle_show_time_chart", False):
             try:
-                from chart_view import render_forecast_vs_actual_chart
+                from dashboard.map_tab.chart_view import render_forecast_vs_actual_chart
                 render_forecast_vs_actual_chart(
                     selected_date=selected_date,
                     variable=variable,
@@ -417,17 +417,17 @@ if st.session_state.mode == "map":
 
     render_map_and_panel()
 elif st.session_state.mode == "whatif":
-    from whatif_view import render_whatif_view
+    from dashboard.whatif_tab.whatif_view import render_whatif_view
     render_whatif_view(
         sample_index=sample_index,
         viewing_variable=variable,
         apply_rain_scale=apply_rain_scale,
     )
 elif st.session_state.mode == "extreme":
-    from extremes_view import render_extreme_events_tab
+    from dashboard.extremes_tab.extremes_view import render_extreme_events_tab
     render_extreme_events_tab(apply_rain_scale=apply_rain_scale)
 elif st.session_state.mode == "results":
-    from results_view import render_results_tab
+    from dashboard.results_tab.results_view import render_results_tab
     render_results_tab(
         view=st.session_state.get("results_view_select", "Scores"),
         period=st.session_state.get("results_period_select", "2022-2025 test period"),

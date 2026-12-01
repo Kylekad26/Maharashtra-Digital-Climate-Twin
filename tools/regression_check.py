@@ -1,3 +1,6 @@
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))  # allow running this file directly
 import time
 from datetime import date
 import os
@@ -12,7 +15,7 @@ import numpy as np
 import pandas as pd
 import json
 
-from district_logic import (
+from dashboard.common.district_logic import (
     date_to_index,
     index_to_date,
     district_summary,
@@ -20,13 +23,13 @@ from district_logic import (
     get_daily_cells,
     get_nearest_fallback_cells,
 )
-from chart_view import compute_all_area_series
-from extremes_logic import (
+from dashboard.map_tab.chart_view import compute_all_area_series
+from dashboard.extremes_tab.extremes_logic import (
     get_extreme_events_data,
     compute_event_matrix,
 )
-from explain_text import compute_explanation, INPUT_LABELS
-from data_loader import (
+from dashboard.map_tab.explain_text import compute_explanation, INPUT_LABELS
+from dashboard.common.data_loader import (
     load_mask,
     load_mask_v3,
     load_meta,

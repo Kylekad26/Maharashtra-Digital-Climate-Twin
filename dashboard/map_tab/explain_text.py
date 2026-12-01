@@ -23,7 +23,7 @@ import pandas as pd
 import streamlit as st
 import torch
 
-from data_loader import (
+from dashboard.common.data_loader import (
     get_model,
     load_actual_data,
     load_cell_district_overlap,
@@ -31,7 +31,7 @@ from data_loader import (
     load_forecast_data,
     load_meta,
 )
-from district_logic import date_to_index, get_nearest_fallback_cells
+from dashboard.common.district_logic import date_to_index, get_nearest_fallback_cells
 from ui_ready_bundle.model_inference import predict
 
 # ---- Constants ----

@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from data_loader import (
+from dashboard.common.data_loader import (
     load_actual_data,
     load_cell_district_overlap,
     load_cell_taluka_overlap,
@@ -27,7 +27,7 @@ from data_loader import (
     load_meta,
     load_talukas_geojson,
 )
-from district_logic import FIRST_DATE, get_nearest_fallback_cells
+from dashboard.common.district_logic import FIRST_DATE, get_nearest_fallback_cells
 
 # ---- Constants ----
 TOTAL_DAYS = 1728  # 2022-01-01 to 2026-09-24 (2026 ends on 2026-09-24)

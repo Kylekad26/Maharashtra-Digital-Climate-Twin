@@ -12,8 +12,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit_folium import st_folium
 
-from data_loader import load_geojson, load_meta
-from extremes_logic import (
+from dashboard.common.data_loader import load_geojson, load_meta
+from dashboard.extremes_tab.extremes_logic import (
     EVENT_FIXED,
     EVENT_UNUSUAL,
     PARTIAL_YEAR,
@@ -21,7 +21,7 @@ from extremes_logic import (
     find_longest_streak,
     get_extreme_events_data,
 )
-from extremes_map import build_extremes_folium_map
+from dashboard.extremes_tab.extremes_map import build_extremes_folium_map
 
 
 # ---- Rendering ----
