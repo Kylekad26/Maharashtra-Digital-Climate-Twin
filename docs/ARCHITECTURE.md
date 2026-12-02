@@ -1,12 +1,15 @@
 # Architecture Overview
 
+This document describes the structure of the Maharashtra Digital Climate Twin codebase: modules, data loading, data flow per tab, shared state, the Cozy look and conventions.
+
 ## Repository layout
 
 ```
 app.py                      Streamlit entry point (run: streamlit run app.py)
 dashboard/
-  common/                   data_loader.py, district_logic.py, styles.py
-  map_tab/                  map_view.py, chart_view.py, explain_text.py
+  common/                   data_loader.py, district_logic.py, sidebar.py, region_picker.py, rain_toggle.py,
+                            help_text.py, intro.py, map_shapes.py, styles.py, theme.py
+  map_tab/                  map_page.py, summary_view.py, map_view.py, chart_view.py, explain_text.py
   whatif_tab/               whatif_logic.py, whatif_map.py, whatif_view.py
   extremes_tab/             extremes_logic.py, extremes_map.py, extremes_view.py
   results_tab/              results_view.py
@@ -20,69 +23,91 @@ ui_ready_bundle/            data bundle and model weights (not in git)
 ```
 
 Run the tools and tests from the repository root, for example `python -m tools.verify_regression` and `python -m tests.test_bundle_smoke`.
-File names in the tables below are written with their folder; line numbers in the call-site table refer to the files before the reorganisation and may have shifted.
-
-
-This document describes the structure of the Maharashtra Digital Climate Twin codebase, module connections, data flows, shared state keys, and conventions.
 
 ---
 
 ## 1. Module Inventory
 
-Every Python module in this repository, its primary purpose, and its public interface:
-
-| Module | Primary Purpose | Called By / Functions Called | Execution Scope |
-| :--- | :--- | :--- | :--- |
-| `app.py` | Main Streamlit application entry point; mode switcher, persistent sidebar controls, layout containers. | Top-level script. Invokes tab renderers: `build_folium_map`, `render_whatif_view`, `render_extreme_events_tab`, `render_results_tab`, `render_forecast_vs_actual_chart`, `render_explain_dialog`. | App Runtime |
-| `dashboard/common/data_loader.py` | Centralized caching and disk loader for model checkpoints, bundle arrays, overlap tables, and GeoJSON boundaries. | Called by almost all modules. Provides: `get_model()`, `load_meta()`, `load_geojson()`, `load_cells_geojson()`, `load_cells_v3_geojson()`, `load_edge_fill_geojson()`, `load_talukas_geojson()`, `load_forecast_data()`, `load_actual_data()`, `load_cube9_ui()`, `load_mask()`, `load_mask_v3()`, `load_district_id()`, `load_cell_district_overlap()`, `load_cell_taluka_overlap()`, `load_cell_skill()`. | App Runtime |
-| `dashboard/common/district_logic.py` | Grid coordinate mappings, date index conversions, spatial overlap area-weighting, and Mumbai nearest-cell fallback. | Called by `app.py`, `dashboard/map_tab/map_view.py`, `dashboard/whatif_tab/whatif_logic.py`, `dashboard/extremes_tab/extremes_logic.py`, `dashboard/map_tab/chart_view.py`, `dashboard/map_tab/explain_text.py`. Functions: `date_to_index()`, `index_to_date()`, `build_grid_assignment()`, `get_daily_cells()`, `district_summary()`, `get_nearest_fallback_cells()`. | App Runtime |
-| `dashboard/map_tab/map_view.py` | Interactive Folium map renderer for the Map View tab; district and cell styling, floating legend control. | Called by `app.py`. Functions: `build_folium_map()`, `_build_legend_control()`, `get_fixed_colormap()`. | App Runtime |
-| `dashboard/map_tab/chart_view.py` | Isolated time-series comparison chart ("Forecast vs actual over time") inside an `st.fragment`. | Called by `app.py`. Function: `render_forecast_vs_actual_chart()`. | App Runtime |
-| `dashboard/map_tab/explain_text.py` | "Why this forecast?" modal dialog logic and text generation using seasonal climatology baseline attribution. | Called by `app.py`. Functions: `render_explain_dialog()`, `compute_explanation()`, `get_seasonal_normals_dict()`. | App Runtime |
-| `dashboard/whatif_tab/whatif_logic.py` | What-if scenario execution applying physical perturbations to 7-day input windows and evaluating live model inference. | Called by `dashboard/whatif_tab/whatif_view.py`. Function: `run_whatif_scenario()`. | App Runtime |
-| `dashboard/whatif_tab/whatif_map.py` | Folium choropleth map renderer for scenario forecasts and baseline differences. | Called by `dashboard/whatif_tab/whatif_view.py`. Function: `build_whatif_folium_map()`. | App Runtime |
-| `dashboard/whatif_tab/whatif_view.py` | UI layout for the What-If Simulator tab; handles scenario parameter selections and summary panels. | Called by `app.py`. Function: `render_whatif_view()`. | App Runtime |
-| `dashboard/extremes_tab/extremes_logic.py` | Vectorized matrix operations computing daily area-weighted series and threshold breaches for actual and forecast arrays. | Called by `dashboard/extremes_tab/extremes_view.py`. Functions: `get_extreme_events_data()`, `compute_event_matrix()`, `find_longest_streak()`. | App Runtime |
-| `dashboard/extremes_tab/extremes_map.py` | Folium choropleth map renderer for extreme event occurrence days by district and taluka. | Called by `dashboard/extremes_tab/extremes_view.py`. Function: `build_extremes_folium_map()`. | App Runtime |
-| `dashboard/extremes_tab/extremes_view.py` | Main renderer for Extreme Events tab: calendar heatmaps, monthly bars, and forecast verification ("Did the forecast catch these days?"). | Called by `app.py`. Function: `render_extreme_events_tab()`. | App Runtime |
-| `dashboard/results_tab/results_view.py` | Results & Models tab renderer: verification tables across periods and measures, model build history bar chart, and findings list. | Called by `app.py`. Function: `render_results_tab()`, `load_scores_v2()`, `load_model_history()`. | App Runtime |
-| `dashboard/common/styles.py` | Global custom CSS injection: typography, chrome layout, button styling, dialog sizing, and container rules. | Called by `app.py`. Function: `inject_custom_css()`. | App Runtime |
-| `tests/test_bundle_smoke.py` | Standalone verification test script verifying bundle data files, date conversions, spatial fallbacks, and model parity. | Executed standalone CLI test: `python test_bundle_smoke.py`. | **Offline test** (not imported by app) |
-| `tools/build_boundary_assets.py` | Offline utility script for generating boundary geometries and overlap weights. Writes to `ui_ready_bundle/data/` and `data/`. | Standalone builder script. | **Offline builder** (not imported by app) |
-| `run_channel_ablation.py` | Offline script for running input channel sensitivity ablations. **Obsolete/broken**: imports removed `load_year_data` function. | Standalone analysis script. | **Offline script** (broken, not imported by app) |
-| `ui_ready_bundle/model_defs.py` | PyTorch network definition (`ResUNet`) architecture with residual blocks and skip connections. | Imported by `ui_ready_bundle/model_inference.py`. Class: `ResUNet`. | App Runtime |
-| `ui_ready_bundle/model_inference.py` | Model checkpoint loading and forward inference wrapper with physical denormalization and rain scaling. | Called by `dashboard/common/data_loader.py`, `dashboard/whatif_tab/whatif_logic.py`, `dashboard/map_tab/explain_text.py`, `tests/test_bundle_smoke.py`. Functions: `load_model()`, `predict()`. | App Runtime |
-
----
-
-## 2. Data Loader Call Sites & Status
-
-AST parse of `dashboard/common/data_loader.py` functions that open bundle data files and their call sites across the codebase:
-
-| Function | Files Loaded | Called From (Module:Line) | Status |
-| :--- | :--- | :--- | :--- |
-| `get_model()` | `model.pt` | `test_bundle_smoke.py:101`, `whatif_logic.py:54` | Used (live inference & smoke test) |
-| `load_meta()` | `meta.json` | `extremes_view.py:185`, `district_logic.py:64,127,188,215`, `whatif_logic.py:56`, `test_bundle_smoke.py:38` | Used |
-| `load_geojson()` | `maharashtra_districts.geojson` | `app.py:288`, `extremes_view.py:145`, `district_logic.py:128`, `test_bundle_smoke.py:61` | Used |
-| `load_cells_geojson()` | `cells.geojson` | None | **Unused** (imported in `map_view.py:16`, never called) |
-| `load_forecast_data()` | `forecast.npy` | `chart_view.py:46,62`, `district_logic.py:182`, `extremes_logic.py:53`, `map_view.py:162`, `test_bundle_smoke.py:94` | Used |
-| `load_actual_data()` | `actual.npy` | `chart_view.py:47,63`, `district_logic.py:194`, `extremes_logic.py:52`, `map_view.py:163` | Used |
-| `load_cube9_ui()` | `cube9_ui.npy` | `explain_text.py:149`, `whatif_logic.py:55`, `test_bundle_smoke.py:93` | Used |
-| `load_mask()` | `mask.npy` | `district_logic.py:62,121,124` | Used (v2 fallback branch) |
-| `load_district_id()` | `district_id.npy` | `district_logic.py:63` | Used (v2 fallback branch) |
-| `load_cells_v3_geojson()` | `cells_v3.geojson` | `app.py:307`, `map_view.py:351`, `whatif_map.py:169` | Used |
-| `load_edge_fill_geojson()` | `edge_fill.geojson` | `app.py:308` | Used (cache warm-up in `app.py`; imported in `map_view.py:18` but not called) |
-| `load_mask_v3()` | `mask_v3.npy` | `app.py:309`, `district_logic.py:83,117` | Used |
-| `load_cell_district_overlap()` | `cell_district_overlap.csv` | `app.py:310`, `chart_view.py:52,68`, `district_logic.py:84,118,220`, `explain_text.py:101`, `extremes_logic.py:56`, `whatif_logic.py:100` | Used |
-| `load_talukas_geojson()` | `talukas_assigned.geojson`, `maharashtra_talukas.geojson` | `app.py:311`, `chart_view.py:92,162,203`, `district_logic.py:287`, `extremes_logic.py:103`, `extremes_map.py:136`, `map_view.py:205`, `whatif_logic.py:133`, `whatif_map.py:196` | Used |
-| `load_cell_taluka_overlap()` | `cell_taluka_overlap.csv` | `app.py:312`, `chart_view.py:109`, `district_logic.py:286`, `extremes_logic.py:104`, `whatif_logic.py:132` | Used |
-| `load_cell_skill()` | `cell_skill.npy` | None | **Unused** (imported in `map_view.py:21`, never called) |
-
-*Note on `load_year_data`*: Does **not** exist in `dashboard/common/data_loader.py`. Only referenced by `run_channel_ablation.py:4`, rendering that offline script non-functional under the current bundle.
+| Module | Purpose | Main public functions |
+| :--- | :--- | :--- |
+| `app.py` | Entry point: injects the CSS, draws the mode switcher and sidebar, then renders the chosen tab (each tab is imported only when used). | `render_mode_switcher()`, `render_tab()` |
+| `dashboard/common/data_loader.py` | Cached loaders for the model, bundle arrays, overlap tables, boundaries and score files. | `get_model()`, `load_*()` (see section 2) |
+| `dashboard/common/district_logic.py` | Grid constants, date/index conversion, area-weighted district and taluka aggregation, Mumbai nearest-cell fallback. | `date_to_index()`, `index_to_date()`, `build_grid_assignment()`, `get_daily_cells()`, `district_summary()` |
+| `dashboard/common/sidebar.py` | The sidebar shared by all tabs: title, date, variable, rain correction, region. | `SidebarChoices`, `render_sidebar()` |
+| `dashboard/common/region_picker.py` | Region box (district form with Load) and the collapsed Advanced box (model cells). | `render_region_picker()`, `render_advanced_options()`, `region_options()` |
+| `dashboard/common/rain_toggle.py`, `help_text.py` | The rain-correction toggle and its help text. | `render_rain_toggle()`, `RAIN_SCALE_HELP` |
+| `dashboard/common/intro.py` | Opening scene (sun, clouds, rain, sprout; CSS and inline SVG) shown once per session. Plays for about 4.5 s (longer only if the page is not ready) and stays until the page is ready; click anywhere or press Skip to dismiss; a still title when reduced motion is on. | `show_intro_once()`, `mark_app_ready()` |
+| `dashboard/common/map_shapes.py` | Folium helpers shared by the three map builders: outlines, labels, masks, legends, click highlight. | `new_base_map()`, `add_mask()`, `add_district_labels()`, `add_cell_layer()`, ... |
+| `dashboard/common/theme.py` | The Cozy colours as constants for the page, maps and Plotly charts. | `COLOURS`, `MAP_COLOURS`, `map_theme()`, `style_figure()`, `show_plotly()` |
+| `dashboard/common/styles.py` | All CSS: layout, viewport-sized map, raised buttons, spinner ring, CSS variables built from `theme.py`; fixed-height slots. | `inject_custom_css()`, `card()`, `map_slot()`, `chart_slot()`, `CHART_HEIGHTS` |
+| `dashboard/map_tab/map_page.py` | Map View layout: summary metrics, map, forecast chart, "More detail" box. | `render_map_view()` |
+| `dashboard/map_tab/summary_view.py` | The three forecast numbers shown above the map. | `render_summary_metrics()` |
+| `dashboard/map_tab/map_view.py` | Folium choropleth for the Map View. | `build_folium_map()`, `get_fixed_colormap()` |
+| `dashboard/map_tab/chart_view.py` | Forecast-vs-actual chart inside an `st.fragment`. | `render_forecast_vs_actual_chart()`, `compute_all_area_series()` |
+| `dashboard/map_tab/explain_text.py` | "Why this forecast?" dialog and calculation. | `render_explain_dialog()`, `compute_explanation()` |
+| `dashboard/whatif_tab/whatif_logic.py` | Applies a scenario to the 7-day input window and runs live inference. | `run_whatif_scenario()` |
+| `dashboard/whatif_tab/whatif_map.py`, `whatif_view.py` | What-If map and tab layout. | `build_whatif_folium_map()`, `render_whatif_view()` |
+| `dashboard/extremes_tab/extremes_logic.py` | Daily series and threshold events for actual and forecast data. | `get_extreme_events_data()`, `compute_event_matrix()`, `find_longest_streak()` |
+| `dashboard/extremes_tab/extremes_map.py`, `extremes_view.py` | Extreme Events map and tab layout (counts, calendar, monthly bars, timeline). | `build_extremes_folium_map()`, `render_extreme_events_tab()` |
+| `dashboard/results_tab/results_view.py` | Results & Models tab and its sidebar controls. | `render_results_controls()`, `render_results_tab()` |
+| `tests/test_bundle_smoke.py`, `tools/*` | Offline checks and builders (not imported by the app). | run with `python -m ...` |
+| `ui_ready_bundle/model_defs.py`, `model_inference.py` | ResUNet definition and the inference wrapper. | `ResUNet`, `load_model()`, `predict()` |
 
 ---
 
-## 3. Boundary Files and Root `data/` Directory
+## 2. Data Loader Functions
+
+All loaders live in `dashboard/common/data_loader.py`. Files are read from `ui_ready_bundle/` (`ui_ready_bundle/data/` for arrays and tables).
+
+| Function | File | Used by |
+| :--- | :--- | :--- |
+| `get_model()` | `model.pt` | `whatif_logic`, `explain_text` |
+| `load_meta()` | `data/meta.json` | `district_logic`, `chart_view`, `whatif_logic`, `extremes_logic` |
+| `load_stats()` | `stats.json` | `whatif_logic`, `explain_text` |
+| `load_scores_v2()`, `load_model_history()` | `scores_v2.json`, `model_history.json` | `results_view` (scores also `explain_text`) |
+| `load_rain_scale_k()` | `meta.json` | rain scale factor (k = 1.164) in all calculations and `rain_toggle` |
+| `load_geojson()` | `maharashtra_districts.geojson` | maps, region picker, `district_logic` |
+| `load_forecast_data()`, `load_actual_data()` | `data/forecast.npy`, `data/actual.npy` | `district_logic`, `chart_view`, `map_view`, `extremes_logic`, `explain_text` |
+| `load_cube9_ui()`, `load_land_mask()` | `data/cube9_ui.npy`, `data/land_mask.npy` | `whatif_logic`, `explain_text` |
+| `load_mask()`, `load_district_id()` | `data/mask.npy`, `data/district_id.npy` | `district_logic` (older grid fallback) |
+| `load_mask_v3()` | `data/mask_v3.npy` | `district_logic`, cache warm-up in `map_page` |
+| `load_cells_v3_geojson()`, `load_edge_fill_geojson()` | `cells_v3.geojson`, `edge_fill.geojson` | `map_view`, `whatif_map`; cache warm-up in `map_page` |
+| `load_cell_district_overlap()`, `load_cell_taluka_overlap()` | overlap CSVs | aggregation in `district_logic`, `chart_view`, `whatif_logic`, `extremes_logic` |
+| `load_talukas_geojson()` | `talukas_assigned.geojson` (or `maharashtra_talukas.geojson`) | maps and taluka aggregation |
+
+Run `grep -rn load_ dashboard` for exact call sites; they move often, so none are listed by line number here.
+
+---
+
+## 3. Import Graph
+
+```text
+                                  app.py
+                                    |
+          +-------------+-----------+-----------+--------------+
+          |             |           |           |              |
+      styles.py     sidebar.py   map_page.py  whatif_view.py  extremes_view.py  results_view.py
+          |             |           |           |              |                 |
+       theme.py   region_picker,    |           |              |                 |
+                  rain_toggle,  summary_view,   |              |                 |
+                  intro         chart_view,     |              |                 |
+                                map_view,    whatif_logic,  extremes_logic,      |
+                                explain_text whatif_map     extremes_map         |
+                                    |           |              |                 |
+                                    +-----+-----+--------------+                 |
+                                          |                                      |
+                                map_shapes.py, theme.py (maps and charts)        |
+                                          |                                      |
+                                    district_logic.py                            |
+                                          |                                      |
+                                    data_loader.py <-----------------------------+
+                                          |
+                                ui_ready_bundle.model_inference -> model_defs
+```
+
+---
+
+## 4. Boundary Files and Root `data/` Directory
 
 The repository root contains an untracked `data/` folder containing boundary geometry and overlap assets:
 - `data/cell_district_overlap.csv`
@@ -97,7 +122,7 @@ Comparison between root `data/` files and `ui_ready_bundle/data/`:
 - Every file in `data/` is byte-for-byte **IDENTICAL** to its counterpart in `ui_ready_bundle/data/`.
 
 ### Loader Fallback Logic
-In `dashboard/common/data_loader.py` (lines 72–131), functions attempt to read from `ui_ready_bundle/data/` first. If absent, they fall back to root `data/`:
+In `dashboard/common/data_loader.py`, functions attempt to read from `ui_ready_bundle/data/` first. If absent, they fall back to root `data/`:
 ```python
 p = DATA / "cells_v3.geojson"
 if not p.exists():
@@ -106,44 +131,12 @@ if not p.exists():
 Because all files are present in `ui_ready_bundle/data/`, the running application reads exclusively from **`ui_ready_bundle/data/`**.
 
 ### Builder Script and Git Status
-- `tools/build_boundary_assets.py` writes identical copies simultaneously to both `ui_ready_bundle/data/` and `data/` (lines 278–287, 348–358).
+- `tools/build_boundary_assets.py` writes identical copies simultaneously to both `ui_ready_bundle/data/` and `data/`.
 - The root `data/` directory is **not** tracked by git (`git ls-files data` returns empty) and is untracked in Git status.
 
 ---
 
-## 4. Import Graph
-
-```text
-                               app.py
-                                 │
-     ┌──────────────┬────────────┼─────────────┬──────────────┬──────────────┐
-     │              │            │             │              │              │
-     ▼              ▼            ▼             ▼              ▼              ▼
- styles.py     map_view.py  chart_view.py  whatif_view.py  extremes_view.py results_view.py
-                    │            │             │              │              │
-                    │            │      ┌──────┴──────┐       │              │
-                    │            │      ▼             ▼       ▼              │
-                    │            │ whatif_logic.py whatif_map extremes_map.py│
-                    │            │      │             │       │              │
-                    │            │      │             └───────┤              │
-                    ▼            ▼      ▼                     ▼              ▼
-                 district_logic.py ──► extremes_logic.py ──► explain_text.py │
-                        │                                             │      │
-                        └──────────────────────┬──────────────────────┘      │
-                                               │                             │
-                                               ▼                             ▼
-                                        data_loader.py ◄─────────────────────┘
-                                               │
-                                               ▼
-                                  ui_ready_bundle.model_inference
-                                               │
-                                               ▼
-                                    ui_ready_bundle.model_defs
-```
-
----
-
-## 3. Data Flow per Tab
+## 5. Data Flow per Tab
 
 ### Map View
 - **Bundle Files Read**: `forecast.npy` (`[T, 3, 67, 91]`), `actual.npy` (`[T, 3, 67, 91]`), `maharashtra_districts.geojson`, `cell_district_overlap.csv`, `cell_taluka_overlap.csv`, `meta.json`.
@@ -178,26 +171,28 @@ Because all files are present in `ui_ready_bundle/data/`, the running applicatio
 
 ---
 
-## 4. Shared `st.session_state` Keys
+## 6. The Cozy look
 
-| Key | Managed In | Read In | Purpose |
-| :--- | :--- | :--- | :--- |
-| `mode` | `app.py` (Mode switcher) | `app.py` | Current active tab (`map`, `whatif`, `extreme`, `results`). |
-| `app_selected_date` | `app.py` (Date input) | All tabs | Selected prediction date; preserved across tabs. |
-| `app_selected_variable` | `app.py` (Variable radio) | All tabs | Selected variable (`tmax`, `tmin`, `rain`); preserved across tabs. |
-| `rain_bias_corrected` | `app.py`, `dashboard/extremes_tab/extremes_view.py` | All tabs | Boolean state for rain bias correction toggle ($k = 1.164$). |
-| `loaded_district` | `app.py` (Map View form) | `dashboard/map_tab/map_view.py`, `dashboard/map_tab/chart_view.py`, `dashboard/map_tab/explain_text.py` | Active loaded district for Map View ("All Maharashtra" or district name). |
-| `whatif_loaded_district`| `app.py` (What-If form) | `dashboard/whatif_tab/whatif_view.py` | Active loaded district for What-If Simulator. |
-| `extreme_loaded_district`| `dashboard/extremes_tab/extremes_view.py` (Form)| `dashboard/extremes_tab/extremes_view.py` | Active loaded district for Extreme Events tab. |
-| `show_model_cells` | `app.py` (Toggle) | `dashboard/map_tab/map_view.py` | Toggle for displaying model grid cells on Folium map. |
-| `results_view_select` | `app.py` (Sidebar radio) | `dashboard/results_tab/results_view.py` | Selected view in Results tab (`Scores`, `How it improved`). |
-| `results_period_select` | `app.py` (Sidebar select)| `dashboard/results_tab/results_view.py` | Selected evaluation period in Results tab. |
-| `results_measure_select`| `app.py` (Sidebar select)| `dashboard/results_tab/results_view.py` | Selected error metric in Results tab (`MAE`, `RMSE`, `bias`). |
-| `results_var_radio` | `app.py` (Sidebar radio) | `dashboard/results_tab/results_view.py` | Selected variable for step progression chart. |
+The app has a single look, Cozy: leaf green on warm cream, rounded cards, pill buttons, the Nunito font (with a system fallback), and small leaf and sun marks in headings. There is no theme selector. The values live in these places:
+
+- `dashboard/common/theme.py`: plain constants. `COLOURS` (page colours, radii, shadow, button colours), `CHART_COLORWAY`, `MAP_COLOURS` (tile recolouring filter, mask colour, label and legend colours). `style_figure()` and `show_plotly()` apply them to every Plotly chart.
+- `dashboard/common/styles.py`: `theme_variables()` writes `COLOURS` as CSS variables (`--bg`, `--accent`, `--input-radius`, ...), and every CSS rule reads those variables. To change a colour or radius, edit `COLOURS` in `theme.py`.
+- `.streamlit/config.toml` sets Streamlit's own theme to the same cream and green, so the page does not flash another colour while it loads.
+
+Contrast notes: body text is kept at about 4.5:1 or better. The filled button face is `#43813F` with cream text (4.59:1), the lightest green that passes. Known exception: in-bar value labels on the grouped bar chart.
 
 ---
 
-## 5. Architectural Conventions
+## 7. Layout and sizes
+
+- The map card is sized from the window: `--map-h` in `styles.py` is the window height minus the space above the map (mode bar and metrics), limited to 360 to 1100 px, so the whole map shows on the first screen. The map HTML fills its frame (`FILL_FRAME_CSS` in `map_shapes.py`), and the card has `overflow: hidden`, so corners and the attribution stay inside the border.
+- `map_slot()` and `chart_slot()` reserve the same space while a map or chart is loading. Chart heights are in `CHART_HEIGHTS`.
+- Narrow screens (under 640 px): three metrics per row, two mode buttons per row.
+- Buttons have a raised look (darker bottom edge); hover lifts, press moves down. `prefers-reduced-motion` turns the movement and the loading ring animation off.
+
+---
+
+## 8. Architectural Conventions
 
 1. **Grid Specification**: Dimensions are strictly `67` rows $\times$ `91` columns, at 0.1° resolution.
 2. **Orientation**: North-up. Row 0 corresponds to latitude 22.1°N; row 66 corresponds to 15.5°N (`LAT_GRID` is descending). Columns 0 to 90 correspond to 72.5°E to 81.5°E (`LON_GRID` is ascending).
@@ -209,16 +204,24 @@ Because all files are present in `ui_ready_bundle/data/`, the running applicatio
 
 ---
 
-## 6. How to Add a New View
+## 9. Shared `st.session_state` Keys
 
-1. Add a new module file (e.g. `myview_view.py`) implementing a top-level renderer function `render_myview_tab()`.
-2. Register the mode key and label in `app.py` under the `modes = {...}` dictionary.
-3. Add a branch in `app.py` (`elif st.session_state.mode == "myview":`) calling `render_myview_tab()`.
-4. Define any necessary persistent sidebar widgets in `app.py` within `with st.sidebar:`, guarded by `if st.session_state.mode == "myview":`.
-5. Run `python test_bundle_smoke.py` and test UI switching without session state leaks.
+| Key | Set in | Read in | Purpose |
+| :--- | :--- | :--- | :--- |
+| `mode` | `app.py` | `app.py`, `sidebar.py` | Active tab (`map`, `whatif`, `extreme`, `results`). |
+| `app_selected_date`, `app_selected_variable` | `sidebar.py` | all tabs | Chosen date and variable; kept across tabs. |
+| `rain_bias_corrected` | `rain_toggle.py`, `extremes_view.py` | all tabs | Rain correction on or off (k = 1.164). |
+| `loaded_district`, `whatif_loaded_district`, `extreme_loaded_district` | `region_picker.py` (Load button) | the matching tab | Loaded region ("All Maharashtra" or a district). |
+| `show_model_cells`, `whatif_show_cells` | `region_picker.py` (Advanced box) | map builders | Show model grid cells in a district view. |
+| `results_view_select`, `results_period_select`, `results_measure_select`, `results_var_radio` | `results_view.py` (sidebar) | `app.py`, `results_view.py` | Results tab choices. |
+| `intro_shown`, `intro_pending`, `map_warmed_up` | `intro.py`, `map_page.py` | same | One-time flags. |
 
 ---
 
-## Not Verified
+## 10. How to Add a New View
 
-- None. All modules, imports, and state keys verified against repository source code.
+1. Add a module (for example `dashboard/myview_tab/myview_view.py`) with a renderer `render_myview_tab()`.
+2. Add the mode key and label to `MODES` in `app.py`, and a branch in `render_tab()` that imports and calls the renderer.
+3. Put its sidebar controls in `sidebar.py` (or its own `render_*_controls()` function called from there), guarded by the mode.
+4. Draw maps with `map_slot()` and charts with `chart_slot()` and `show_plotly()` so they use the Cozy colours and keep a fixed space.
+5. Run `python -m tests.test_bundle_smoke` and `python -m tools.verify_regression`, then look at the new view in the browser.

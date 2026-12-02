@@ -14,9 +14,8 @@ Called by `app.py` when opening the 'Why this forecast?' modal dialog.
 
 # ---- Imports ----
 from datetime import date, timedelta
-import json
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 import numpy as np
 import pandas as pd
@@ -29,13 +28,23 @@ from dashboard.common.data_loader import (
     load_cell_district_overlap,
     load_cube9_ui,
     load_forecast_data,
-    load_meta,
+    load_land_mask,
+    load_rain_scale_k,
+    load_scores_v2,
+    load_stats,
 )
-from dashboard.common.district_logic import date_to_index, get_nearest_fallback_cells
+from dashboard.common.district_logic import N_INPUT_CHANNELS, VARIABLE_INDEX, WINDOW_DAYS, date_to_index, get_nearest_fallback_cells
 from ui_ready_bundle.model_inference import predict
 
 # ---- Constants ----
 logger = logging.getLogger(__name__)
+
+# Thresholds for the plain-language wording
+BARELY_DEPENDS_TOTAL = 0.05  # total influence below this: "barely depends on any one thing"
+SAME_AS_YESTERDAY_DEGREES = 0.3  # smaller change than this reads "about the same as yesterday"
+LITTLE_RAIN_MM = 1.0
+MAIN_FACTOR_SHARE = 0.40
+ALSO_FACTOR_SHARE = 0.15
 
 INPUT_LABELS = [
     "Last week's daytime highs",
@@ -48,10 +57,6 @@ INPUT_LABELS = [
     "Air humidity",
     "Air pressure",
 ]
-
-LAND_MASK = np.load("ui_ready_bundle/data/land_mask.npy")
-STATS = json.load(open("ui_ready_bundle/stats.json"))
-SCORES = json.load(open("ui_ready_bundle/scores_v2.json"))
 
 
 # ---- Pure helpers ----
@@ -80,7 +85,6 @@ def get_area_weights(region: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         Uses nearest-cell fallback if a district has zero intersecting land cells (e.g., Mumbai).
     """
     overlap = load_cell_district_overlap()
-    meta = load_meta()
     fallbacks = get_nearest_fallback_cells()
 
     if region == "All Maharashtra":
@@ -112,7 +116,7 @@ def get_area_weights(region: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 # ---- Cached loaders ----
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def get_seasonal_normals_dict() -> Dict[Tuple[int, int], np.ndarray]:
     """Precompute seasonal normals for each (month, day) over 2022-2025 actual data (±7 days).
 
@@ -125,8 +129,9 @@ def get_seasonal_normals_dict() -> Dict[Tuple[int, int], np.ndarray]:
     dates_list = [start_d + timedelta(days=i) for i in range(N_days)]
 
     normals = {}
-    target_mean = np.array(STATS["target_mean"], dtype=np.float32)[:, None, None]
-    target_std = np.array(STATS["target_std"], dtype=np.float32)[:, None, None]
+    stats = load_stats()
+    target_mean = np.array(stats["target_mean"], dtype=np.float32)[:, None, None]
+    target_std = np.array(stats["target_std"], dtype=np.float32)[:, None, None]
 
     hist_days = [(i, d) for i, d in enumerate(dates_list) if d.year in [2022, 2023, 2024, 2025]]
 
@@ -153,7 +158,36 @@ def get_seasonal_normals_dict() -> Dict[Tuple[int, int], np.ndarray]:
     return normals
 
 
-@st.cache_data
+def _area_average(grid: np.ndarray, rows: np.ndarray, cols: np.ndarray, weights: np.ndarray) -> float:
+    """Weighted average of a grid over the cells of an area."""
+    return float(np.sum(grid[rows, cols] * weights))
+
+
+def _seasonal_normal(date_val: date) -> np.ndarray:
+    """Normalised seasonal-normal fields (3, 67, 91) for the date; 29 February uses 28 February."""
+    normals = get_seasonal_normals_dict()
+    key = (date_val.month, date_val.day)
+    if key not in normals:
+        key = (date_val.month, min(28, date_val.day))
+    return normals[key]
+
+
+def _replacement_batch(X_orig: np.ndarray, normal_z3: np.ndarray) -> np.ndarray:
+    """Make one copy of the input window per channel, with that channel set to its seasonal normal.
+
+    Temperature and rain channels get the seasonal normal; the other channels are set to zero.
+    Only land cells are replaced.
+    """
+    land_mask = load_land_mask()
+    batch = np.tile(X_orig[None], (N_INPUT_CHANNELS, 1, 1, 1, 1))  # (9, 7, 9, 67, 91)
+    for inp_i in range(N_INPUT_CHANNELS):
+        replacement = normal_z3[inp_i, land_mask] if inp_i in [0, 1, 2] else 0.0
+        for t in range(WINDOW_DAYS):
+            batch[inp_i, t, inp_i, land_mask] = replacement
+    return batch
+
+
+@st.cache_data(show_spinner=False)
 def compute_explanation(
     date_val: date,
     variable: str,
@@ -168,88 +202,60 @@ def compute_explanation(
         date_val: Target forecast date.
         variable: Target variable name ('tmax', 'tmin', or 'rain').
         region: Area name ('All Maharashtra' or district name).
-        apply_rain_scale: Whether the 1.164 rain multiplier toggle is active.
+        apply_rain_scale: Whether the rain multiplier toggle is active.
 
     Returns:
         Dictionary of attribution shares, yesterday baseline, change values, and reliability metrics.
     """
     day_idx = date_to_index(date_val)
-    cube = load_cube9_ui()
-    fc_stored = load_forecast_data()
     models = get_model()
-    meta = load_meta()
-    rain_scale_k = float(meta.get("rain_scale_k", 1.164))
-
-    v_idx = {"tmax": 0, "tmin": 1, "rain": 2}[variable]
+    v_idx = VARIABLE_INDEX[variable]
     var_unit = "°C" if variable in ["tmax", "tmin"] else "mm"
-
     rows, cols, weights = get_area_weights(region)
 
-    # 1. Input window and Yesterday
-    X_orig = np.array(cube[day_idx : day_idx + 7], dtype=np.float32)  # (7, 9, 67, 91)
-    # Yesterday = last window day (index -1)
-    t_mean = float(STATS["target_mean"][v_idx])
-    t_std = float(STATS["target_std"][v_idx])
-    yesterday_grid = X_orig[-1, v_idx] * t_std + t_mean
-    yesterday_val = float(np.sum(yesterday_grid[rows, cols] * weights))
+    # Yesterday is the last day of the input window
+    X_orig = np.array(load_cube9_ui()[day_idx : day_idx + WINDOW_DAYS], dtype=np.float32)  # (7, 9, 67, 91)
+    stats = load_stats()
+    t_mean = float(stats["target_mean"][v_idx])
+    t_std = float(stats["target_std"][v_idx])
+    yesterday_val = _area_average(X_orig[-1, v_idx] * t_std + t_mean, rows, cols, weights)
     if variable == "rain":
         yesterday_val = max(0.0, yesterday_val)
 
-    # 2. Displayed forecast (from stored forecast.npy)
-    fc_grid = fc_stored[day_idx, v_idx].copy()
+    # The forecast as displayed in the app (from the stored forecast)
+    fc_grid = load_forecast_data()[day_idx, v_idx].copy()
     if variable == "rain" and apply_rain_scale:
-        fc_grid = fc_grid * rain_scale_k
+        fc_grid = fc_grid * load_rain_scale_k()
     if variable == "rain":
         fc_grid = np.clip(fc_grid, 0.0, None)
-    displayed_forecast = float(np.sum(fc_grid[rows, cols] * weights))
+    displayed_forecast = _area_average(fc_grid, rows, cols, weights)
     change = displayed_forecast - yesterday_val
 
-    # 3. Model baseline prediction
-    pred_orig = predict(models, X_orig, rain_scale=None)
-    pred_orig_grid = np.array(pred_orig[variable], dtype=float)
-    forecast_unscaled_val = float(np.sum(pred_orig_grid[rows, cols] * weights))
+    # The model's own unscaled forecast, then one forecast per replaced input channel
+    pred_orig_grid = np.array(predict(models, X_orig, rain_scale=None)[variable], dtype=float)
+    forecast_unscaled_val = _area_average(pred_orig_grid, rows, cols, weights)
 
-    # 4. Seasonal baseline replacement
-    normals_dict = get_seasonal_normals_dict()
-    key_normal = (date_val.month, date_val.day)
-    if key_normal not in normals_dict:
-        key_normal = (date_val.month, min(28, date_val.day))
-    normal_z3 = normals_dict[key_normal]  # (3, 67, 91)
-
-    batch_replaced = np.tile(X_orig[None], (9, 1, 1, 1, 1))  # (9, 7, 9, 67, 91)
-
-    for inp_i in range(9):
-        if inp_i in [0, 1, 2]:
-            for t in range(7):
-                batch_replaced[inp_i, t, inp_i, LAND_MASK] = normal_z3[inp_i, LAND_MASK]
-        else:
-            for t in range(7):
-                batch_replaced[inp_i, t, inp_i, LAND_MASK] = 0.0
-
-    x_tensor = torch.from_numpy(batch_replaced)  # (9, 7, 9, 67, 91)
+    x_tensor = torch.from_numpy(_replacement_batch(X_orig, _seasonal_normal(date_val)))  # (9, 7, 9, 67, 91)
     with torch.no_grad():
         p_tensor = torch.stack([m(x_tensor) for m in models]).mean(0).numpy()  # (9, 3, 67, 91)
-
     p_v = p_tensor[:, v_idx] * t_std + t_mean  # (9, 67, 91)
-    influences = []
-    for inp_i in range(9):
-        rep_val = float(np.sum(p_v[inp_i, rows, cols] * weights))
-        inf = forecast_unscaled_val - rep_val
-        influences.append(inf)
 
-    influences = np.array(influences, dtype=np.float64)
+    influences = np.array(
+        [forecast_unscaled_val - _area_average(p_v[inp_i], rows, cols, weights) for inp_i in range(N_INPUT_CHANNELS)],
+        dtype=np.float64,
+    )
     abs_inf = np.abs(influences)
     sum_abs = float(np.sum(abs_inf))
 
-    if sum_abs < 0.05:
-        shares = np.zeros(9, dtype=np.float64)
+    if sum_abs < BARELY_DEPENDS_TOTAL:
+        shares = np.zeros(N_INPUT_CHANNELS, dtype=np.float64)
         barely_depends = True
     else:
         shares = abs_inf / sum_abs
         barely_depends = False
 
     ranked_indices = np.argsort(-shares)
-    test_mae = float(SCORES["test_2022_2025"]["model"][variable]["MAE"])
+    test_mae = float(load_scores_v2()["test_2022_2025"]["model"][variable]["MAE"])
 
     return {
         "assert_passed": True,
@@ -269,6 +275,90 @@ def compute_explanation(
 
 
 # ---- Rendering ----
+FACTOR_ITEM_HTML = (
+    '<div style="margin-bottom: 10px;">'
+    '<div style="font-size: 0.95em; line-height: 1.35; margin-bottom: 3px;">{desc}</div>'
+    '<div style="width: 100%; height: 6px; background-color: var(--track, #e5e7eb); border-radius: 3px; overflow: hidden;">'
+    '<div style="width: {bar_pct:.1f}%; height: 100%; background-color: var(--ink, #111111); border-radius: 3px;"></div>'
+    "</div></div>"
+)
+HEADING_HTML = "<h4 style='margin-top: {top}; margin-bottom: 6px; font-size: 1.15em;'>{text}</h4>"
+PARAGRAPH_HTML = "<p style='margin-bottom: 14px; line-height: 1.4;'>{text}</p>"
+
+
+def _in_short_sentence(res: Dict[str, Any]) -> str:
+    """One sentence comparing the forecast with yesterday, in plain words."""
+    var, region, change = res["variable"], res["region"], res["change"]
+    forecast, yesterday = res["displayed_forecast"], res["yesterday_val"]
+    f_str, y_str, d_abs_str = format_val(forecast, var), format_val(yesterday, var), format_val(abs(change), var)
+
+    if var in ("tmax", "tmin"):
+        kind = "high" if var == "tmax" else "low"
+        start = f"Expected {kind} of {f_str} °C in {region}. Yesterday's {kind} was {y_str} °C, so the forecast is "
+        if abs(change) < SAME_AS_YESTERDAY_DEGREES:
+            return start + "about the same as yesterday."
+        wording = "warmer" if change > 0 else "cooler"
+        return start + f"about {d_abs_str} °C {wording} than yesterday."
+    if forecast < LITTLE_RAIN_MM and yesterday < LITTLE_RAIN_MM:
+        return "Little or no rain is expected, and none fell yesterday."
+    trend = "pick up by" if change > 0 else "ease by"
+    return f"Expected rainfall of {f_str} mm in {region}. About {y_str} mm fell yesterday, so the forecast expects the rain to {trend} about {d_abs_str} mm."
+
+
+def _render_summary_column(res: Dict[str, Any]) -> None:
+    """Left column: the forecast in short, how reliable it is, and the disclaimer."""
+    st.markdown(HEADING_HTML.format(top="0", text="In short"), unsafe_allow_html=True)
+    st.markdown(PARAGRAPH_HTML.format(text=_in_short_sentence(res)), unsafe_allow_html=True)
+
+    st.markdown(HEADING_HTML.format(top="8px", text="How reliable is this?"), unsafe_allow_html=True)
+    reliability = f"Across 2022 to 2026, forecasts for a typical 11 km area were off by about {res['test_mae']:.1f} {res['unit']} on average."
+    if res["variable"] == "rain":
+        reliability += " Rain is the hardest to forecast: a storm that starts that day cannot be seen coming from last week's weather."
+    st.markdown(PARAGRAPH_HTML.format(text=reliability), unsafe_allow_html=True)
+
+    st.caption("This shows what the forecast paid attention to. It does not prove that these things caused the weather.")
+
+
+def _factor_description(idx: int, share: float, influence: float, var: str, unit: str) -> str:
+    """One line about an input: how much it mattered and, for weather inputs, which way it pushed."""
+    label = INPUT_LABELS[idx]
+    if share >= MAIN_FACTOR_SHARE:
+        importance = "main factor"
+    elif share >= ALSO_FACTOR_SHARE:
+        importance = "also a factor"
+    else:
+        importance = "minor"
+    if idx in [0, 1, 2]:
+        direction = "up" if influence > 0 else "down"
+        return f"<b>{label}</b> &ndash; {importance}: compared with a normal week for this time of year, pushed the forecast {direction} by {format_val(abs(influence), var)} {unit}."
+    return f"<b>{label}</b> &ndash; {importance}."
+
+
+def _render_factors_column(res: Dict[str, Any]) -> None:
+    """Right column: the three inputs the forecast leaned on most, with a bar for each."""
+    var, unit, shares, influences = res["variable"], res["unit"], res["shares"], res["influences"]
+    st.markdown(HEADING_HTML.format(top="0", text="What the forecast is based on"), unsafe_allow_html=True)
+    if res["barely_depends"]:
+        st.markdown("<p style='margin-bottom: 8px;'>The forecast barely depends on any one thing.</p>", unsafe_allow_html=True)
+        return
+
+    for idx in res["ranked_indices"][:3]:
+        desc = _factor_description(idx, shares[idx], influences[idx], var, unit)
+        bar_pct = min(100.0, max(0.0, float(shares[idx] * 100.0)))
+        st.markdown(FACTOR_ITEM_HTML.format(desc=desc, bar_pct=bar_pct), unsafe_allow_html=True)
+
+    with st.expander("Show details"):
+        detail_rows = [
+            {
+                "Factor": INPUT_LABELS[i],
+                "Share": f"{shares[i]*100:.0f}%",
+                "Effect size": f"{format_val(abs(influences[i]), var)} {unit}",
+            }
+            for i in range(N_INPUT_CHANNELS)
+        ]
+        st.dataframe(pd.DataFrame(detail_rows), width="stretch", hide_index=True)
+
+
 def render_explain_dialog(
     date_val: date,
     variable: str,
@@ -281,101 +371,8 @@ def render_explain_dialog(
         st.warning("Forecast explanation details are currently unavailable.")
         return
 
-    yesterday_val = res["yesterday_val"]
-    displayed_forecast = res["displayed_forecast"]
-    change = res["change"]
-    var = res["variable"]
-    unit = res["unit"]
-    reg_name = res["region"]
-    influences = res["influences"]
-    shares = res["shares"]
-    barely_depends = res["barely_depends"]
-    ranked_indices = res["ranked_indices"]
-    test_mae = res["test_mae"]
-
     col_left, col_right = st.columns([0.45, 0.55], gap="large")
-
     with col_left:
-        # A. "In short"
-        st.markdown("<h4 style='margin-top: 0; margin-bottom: 6px; font-size: 1.15em;'>In short</h4>", unsafe_allow_html=True)
-        f_str = format_val(displayed_forecast, var)
-        y_str = format_val(yesterday_val, var)
-        d_abs_str = format_val(abs(change), var)
-
-        if var == "tmax":
-            if abs(change) < 0.3:
-                s_short = f"Expected high of {f_str} °C in {reg_name}. Yesterday's high was {y_str} °C, so the forecast is about the same as yesterday."
-            else:
-                wording = "warmer" if change > 0 else "cooler"
-                s_short = f"Expected high of {f_str} °C in {reg_name}. Yesterday's high was {y_str} °C, so the forecast is about {d_abs_str} °C {wording} than yesterday."
-        elif var == "tmin":
-            if abs(change) < 0.3:
-                s_short = f"Expected low of {f_str} °C in {reg_name}. Yesterday's low was {y_str} °C, so the forecast is about the same as yesterday."
-            else:
-                wording = "warmer" if change > 0 else "cooler"
-                s_short = f"Expected low of {f_str} °C in {reg_name}. Yesterday's low was {y_str} °C, so the forecast is about {d_abs_str} °C {wording} than yesterday."
-        else:  # rain
-            if displayed_forecast < 1.0 and yesterday_val < 1.0:
-                s_short = "Little or no rain is expected, and none fell yesterday."
-            else:
-                trend = "pick up by" if change > 0 else "ease by"
-                s_short = f"Expected rainfall of {f_str} mm in {reg_name}. About {y_str} mm fell yesterday, so the forecast expects the rain to {trend} about {d_abs_str} mm."
-
-        st.markdown(f"<p style='margin-bottom: 14px; line-height: 1.4;'>{s_short}</p>", unsafe_allow_html=True)
-
-        # C. "How reliable is this?"
-        st.markdown("<h4 style='margin-top: 8px; margin-bottom: 6px; font-size: 1.15em;'>How reliable is this?</h4>", unsafe_allow_html=True)
-        rel_text = f"Across 2022 to 2026, forecasts for a typical 11 km area were off by about {test_mae:.1f} {unit} on average."
-        if var == "rain":
-            rel_text += " Rain is the hardest to forecast: a storm that starts that day cannot be seen coming from last week's weather."
-        st.markdown(f"<p style='margin-bottom: 14px; line-height: 1.4;'>{rel_text}</p>", unsafe_allow_html=True)
-
-        # D. Disclaimer
-        st.caption("This shows what the forecast paid attention to. It does not prove that these things caused the weather.")
-
+        _render_summary_column(res)
     with col_right:
-        # B. "What the forecast is based on"
-        st.markdown("<h4 style='margin-top: 0; margin-bottom: 6px; font-size: 1.15em;'>What the forecast is based on</h4>", unsafe_allow_html=True)
-
-        if barely_depends:
-            st.markdown("<p style='margin-bottom: 8px;'>The forecast barely depends on any one thing.</p>", unsafe_allow_html=True)
-        else:
-            top3 = ranked_indices[:3]
-            for idx in top3:
-                lbl = INPUT_LABELS[idx]
-                sh = shares[idx]
-                inf = influences[idx]
-
-                if sh >= 0.40:
-                    imp = "main factor"
-                elif sh >= 0.15:
-                    imp = "also a factor"
-                else:
-                    imp = "minor"
-
-                if idx in [0, 1, 2]:
-                    direction = "up" if inf > 0 else "down"
-                    diff_str = format_val(abs(inf), var)
-                    desc = f"<b>{lbl}</b> &ndash; {imp}: compared with a normal week for this time of year, pushed the forecast {direction} by {diff_str} {unit}."
-                else:
-                    desc = f"<b>{lbl}</b> &ndash; {imp}."
-
-                bar_pct = min(100.0, max(0.0, float(sh * 100.0)))
-                item_html = f"""
-                <div style="margin-bottom: 10px;">
-                    <div style="font-size: 0.95em; line-height: 1.35; margin-bottom: 3px;">{desc}</div>
-                    <div style="width: 100%; height: 6px; background-color: #e5e7eb; border-radius: 3px; overflow: hidden;">
-                        <div style="width: {bar_pct:.1f}%; height: 100%; background-color: #111111; border-radius: 3px;"></div>
-                    </div>
-                </div>
-                """
-                st.markdown(item_html, unsafe_allow_html=True)
-
-            with st.expander("Show details"):
-                detail_rows = []
-                for i in range(9):
-                    lbl = INPUT_LABELS[i]
-                    sh_pct = f"{shares[i]*100:.0f}%"
-                    eff_size = f"{format_val(abs(influences[i]), var)} {unit}"
-                    detail_rows.append({"Factor": lbl, "Share": sh_pct, "Effect size": eff_size})
-                st.dataframe(pd.DataFrame(detail_rows), width="stretch", hide_index=True)
+        _render_factors_column(res)

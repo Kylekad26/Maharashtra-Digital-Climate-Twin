@@ -6,13 +6,19 @@ Called by `app.py`.
 """
 
 # ---- Imports ----
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
-import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from streamlit_folium import st_folium
 
-from dashboard.common.data_loader import load_geojson, load_meta
+from dashboard.common.data_loader import load_geojson
+from dashboard.common.rain_toggle import render_rain_toggle
+from dashboard.common.region_picker import ALL_REGION, render_region_picker
+from dashboard.common.theme import show_plotly
+from dashboard.common.styles import CHART_HEIGHTS, MAP_HEIGHT, card, chart_slot, map_slot
 from dashboard.extremes_tab.extremes_logic import (
     EVENT_FIXED,
     EVENT_UNUSUAL,
@@ -24,38 +30,34 @@ from dashboard.extremes_tab.extremes_logic import (
 from dashboard.extremes_tab.extremes_map import build_extremes_folium_map
 
 
+# ---- Constants ----
+MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+WEEKDAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+FEW_EVENT_DAYS = 10  # fewer event days than this is too few to say much about
+NO_DATA_BAR_FRACTION = 0.15  # height of the hatched "no data" bars, as a share of the tallest bar
+
+
 # ---- Rendering ----
-
-
-def render_monthly_barchart(
-    year: int,
-    months_yr: np.ndarray,
-    event_counts_daily: np.ndarray,
-    area_title: str,
-):
-    """
-    Renders monthly bar chart of event days Jan..Dec.
-    Months with no data (Oct, Nov, Dec in 2026) are hatched/labeled 'no data'.
-    """
-    month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    monthly_counts = []
-    has_data = []
-
+def _monthly_counts(year: int, months_yr: np.ndarray, daily_events: np.ndarray) -> Tuple[List[int], List[bool]]:
+    """Event days per month, and whether each month has data (2026 stops at September)."""
+    counts, has_data = [], []
     for m in range(1, 13):
-        m_mask = (months_yr == m)
         if year == PARTIAL_YEAR and m > 9:
-            monthly_counts.append(0)
+            counts.append(0)
             has_data.append(False)
         else:
-            c = int(event_counts_daily[m_mask].sum())
-            monthly_counts.append(c)
+            counts.append(int(daily_events[months_yr == m].sum()))
             has_data.append(True)
+    return counts, has_data
+
+
+def _monthly_figure(year: int, months_yr: np.ndarray, daily_events: np.ndarray, area_title: str) -> go.Figure:
+    """Bar chart of event days per month; months without data get a hatched placeholder bar."""
+    counts, has_data = _monthly_counts(year, months_yr, daily_events)
+    active_x = [MONTH_NAMES[i] for i in range(12) if has_data[i]]
+    active_y = [counts[i] for i in range(12) if has_data[i]]
 
     fig = go.Figure()
-
-    # Active months trace
-    active_x = [month_names[i] for i in range(12) if has_data[i]]
-    active_y = [monthly_counts[i] for i in range(12) if has_data[i]]
     fig.add_trace(go.Bar(
         x=active_x,
         y=active_y,
@@ -63,11 +65,9 @@ def render_monthly_barchart(
         marker_color="#d95f02",
         hovertemplate="%{x}: %{y} days<extra></extra>",
     ))
-
-    # Partial / No Data months trace
     if year == PARTIAL_YEAR:
-        no_data_x = [month_names[i] for i in range(12) if not has_data[i]]
-        no_data_y = [max(1, max(active_y, default=1) * 0.15)] * len(no_data_x)
+        no_data_x = [MONTH_NAMES[i] for i in range(12) if not has_data[i]]
+        no_data_y = [max(1, max(active_y, default=1) * NO_DATA_BAR_FRACTION)] * len(no_data_x)
         fig.add_trace(go.Bar(
             x=no_data_x,
             y=no_data_y,
@@ -78,10 +78,9 @@ def render_monthly_barchart(
             ),
             hoverinfo="x+name",
         ))
-
     fig.update_layout(
         title=f"Monthly event days ({area_title}, {year})",
-        height=260,
+        height=CHART_HEIGHTS["monthly"],
         margin=dict(l=40, r=20, t=40, b=30),
         xaxis_title="Month",
         yaxis_title="Days",
@@ -89,33 +88,25 @@ def render_monthly_barchart(
         showlegend=(year == PARTIAL_YEAR),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    return fig
 
 
-def render_district_calendar_heatmap(
-    year: int,
-    district_name: str,
-    dates_yr: list,
-    binary_event: np.ndarray,
-    vals_yr: np.ndarray,
-    var: str,
-):
-    """
-    Weekly layout district calendar heatmap highlighting event days.
-    """
+def render_monthly_barchart(year: int, months_yr: np.ndarray, event_counts_daily: np.ndarray, area_title: str) -> None:
+    """Render the monthly bar chart of event days, Jan to Dec."""
+    with chart_slot("monthly"):
+        show_plotly(_monthly_figure(year, months_yr, event_counts_daily, area_title))
+
+
+def _calendar_figure(year: int, district_name: str, dates_yr: list, binary_event: np.ndarray, vals_yr: np.ndarray, var: str) -> go.Figure:
+    """Weekly calendar heatmap: one square per day, one column per week, event days highlighted."""
     unit = "°C" if var == "tmax" else "mm"
     val_label = "Max temp" if var == "tmax" else "Rain"
-    weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
-    start_weekday = dates_yr[0].weekday()
-    day_of_year = np.arange(len(dates_yr))
-    week = (day_of_year + start_weekday) // 7
+    week = (np.arange(len(dates_yr)) + dates_yr[0].weekday()) // 7
     weekday = np.array([d.weekday() for d in dates_yr])
-
-    hover_text = []
-    for d, b, v in zip(dates_yr, binary_event, vals_yr):
-        tag = "EVENT" if b else "Normal"
-        hover_text.append(f"{d:%d %b %Y}: {val_label} {v:.1f} {unit} ({tag})")
+    hover_text = [
+        f"{d:%d %b %Y}: {val_label} {v:.1f} {unit} ({'EVENT' if b else 'Normal'})"
+        for d, b, v in zip(dates_yr, binary_event, vals_yr)
+    ]
 
     fig = go.Figure(data=go.Heatmap(
         x=week,
@@ -130,10 +121,9 @@ def render_district_calendar_heatmap(
         zmin=0,
         zmax=1,
     ))
-
     fig.update_layout(
         title=f"Calendar view — {district_name.title()} ({year})",
-        height=200,
+        height=CHART_HEIGHTS["calendar"],
         margin=dict(l=40, r=20, t=40, b=20),
         xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
         yaxis=dict(
@@ -141,75 +131,95 @@ def render_district_calendar_heatmap(
             zeroline=False,
             tickmode="array",
             tickvals=list(range(7)),
-            ticktext=weekdays,
+            ticktext=WEEKDAY_NAMES,
             autorange="reversed",
         ),
         template="plotly_white",
     )
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    return fig
 
 
-def render_extreme_events_tab(apply_rain_scale: bool = None):
-    """
-    Main renderer for the Extreme Events tab.
-    """
-    geojson = load_geojson()
-    meta_districts = sorted(list(set(f["properties"]["district"] for f in geojson["features"])))
-    region_options = ["All Maharashtra"] + meta_districts
+def render_district_calendar_heatmap(
+    year: int,
+    district_name: str,
+    dates_yr: list,
+    binary_event: np.ndarray,
+    vals_yr: np.ndarray,
+    var: str,
+) -> None:
+    """Render a weekly calendar heatmap of one district's event days."""
+    with chart_slot("calendar"):
+        show_plotly(_calendar_figure(year, district_name, dates_yr, binary_event, vals_yr, var))
 
-    if "extreme_loaded_district" not in st.session_state:
-        st.session_state.extreme_loaded_district = "All Maharashtra"
 
-    data = get_extreme_events_data()
+@dataclass
+class EventView:
+    """Everything the Extreme Events tab shows for one year, counting rule and event type."""
 
-    # Left sidebar controls
+    year: int
+    how_to_count: str
+    event_label: str
+    var: str
+    partial_note: str
+    dates: list
+    months: np.ndarray
+    districts: list
+    taluka_meta: Any
+    ev_ac: np.ndarray  # (days, districts) actual event days
+    ev_fc: np.ndarray  # (days, districts) forecast event days
+    val_ac: np.ndarray  # (days, districts) actual values
+    val_fc: np.ndarray  # (days, districts) forecast values
+    day_counts: np.ndarray  # event days per district
+    taluka_day_counts: np.ndarray  # event days per taluka
+
+    @property
+    def unit(self) -> str:
+        """Unit of the variable behind the event."""
+        return "°C" if self.var == "tmax" else "mm"
+
+
+def _render_sidebar_controls() -> Tuple[int, str, str, bool]:
+    """Draw the sidebar controls and return (year, how to count, event type, bias-correct rain)."""
     with st.sidebar:
-        with st.container(border=True):
+        with card("events"):
             st.subheader("Extreme Events")
-            year = st.selectbox("Year", options=[2022, 2023, 2024, 2025, 2026], index=2, key="extreme_year")
-
+            year = st.selectbox("Year", options=[2022, 2023, 2024, 2025, 2026], index=2, key="extreme_year", help="The year to count event days in. 2026 covers January to 24 September only.")
             how_to_count = st.selectbox(
                 "How to count",
                 options=["Fixed limits", "Unusual for this area"],
                 index=0,
                 key="extreme_how_to_count",
+                help="Fixed limits: the same threshold everywhere. Unusual for this area: compared with what that area measured in 2022-2025.",
             )
-
             with st.popover("ⓘ Info"):
                 st.write(
                     "Fixed limits were set for station records. This data runs about 1.5 C cooler for max "
                     "temperature and averages rain over 11 km areas, so very hot and heavy rain days can be undercounted."
                 )
+            events = EVENT_FIXED if how_to_count == "Fixed limits" else EVENT_UNUSUAL
+            event_label = st.radio("Event type", options=[e[0] for e in events], key="extreme_event_type", help="The kind of extreme day to count.")
+            apply_rain_scale = _render_rain_toggle(_event_variable(event_label))
+        render_region_picker("extreme_loaded_district", "extreme_region_form")
+    return year, how_to_count, event_label, apply_rain_scale
 
-            if how_to_count == "Fixed limits":
-                event_options = [e[0] for e in EVENT_FIXED]
-            else:
-                event_options = [e[0] for e in EVENT_UNUSUAL]
 
-            event_label = st.radio("Event type", options=event_options, key="extreme_event_type")
+def _event_variable(event_label: str) -> str:
+    """Return the variable ('tmax' or 'rain') behind an event type; unknown types count as tmax."""
+    for label, var, _ in EVENT_FIXED + EVENT_UNUSUAL:
+        if label == event_label:
+            return var
+    return "tmax"
 
-            # Check if selected event is rain
-            matched_fixed = [e for e in EVENT_FIXED if e[0] == event_label]
-            matched_unusual = [e for e in EVENT_UNUSUAL if e[0] == event_label]
-            curr_var = (matched_fixed[0][1] if matched_fixed else (matched_unusual[0][1] if matched_unusual else "tmax"))
 
-            meta = load_meta()
-            rain_scale_k = float(meta.get("rain_scale_k", 1.164))
+def _render_rain_toggle(var: str) -> bool:
+    """Show the rain correction toggle for rain events; otherwise reuse the stored choice."""
+    if "rain_bias_corrected" not in st.session_state:
+        st.session_state.rain_bias_corrected = True
+    return render_rain_toggle() if var == "rain" else st.session_state.rain_bias_corrected
 
-            if "rain_bias_corrected" not in st.session_state:
-                st.session_state.rain_bias_corrected = True
 
-            if curr_var == "rain":
-                apply_rain_scale = st.toggle(
-                    f"Bias-correct rain (x{rain_scale_k:.3f})",
-                    value=st.session_state.rain_bias_corrected,
-                    key="sidebar_rain_scale",
-                )
-                st.session_state.rain_bias_corrected = apply_rain_scale
-            else:
-                apply_rain_scale = st.session_state.rain_bias_corrected
-
-    # Compute event matrix
+def _load_event_view(data: Dict[str, Any], year: int, how_to_count: str, event_label: str, apply_rain_scale: bool) -> EventView:
+    """Count the event days for the chosen settings and bundle the results."""
     calc = compute_event_matrix(
         year=year,
         how_to_count=how_to_count,
@@ -217,289 +227,242 @@ def render_extreme_events_tab(apply_rain_scale: bool = None):
         data=data,
         apply_rain_scale=apply_rain_scale,
     )
+    return EventView(
+        year=year,
+        how_to_count=how_to_count,
+        event_label=event_label,
+        var=calc["var"],
+        partial_note=" (January to 24 September only)" if year == PARTIAL_YEAR else "",
+        dates=calc["dates_yr"],
+        months=calc["months_yr"],
+        districts=data["districts"],
+        taluka_meta=data["taluka_meta_df"],
+        ev_ac=calc["dist_event_ac"],
+        ev_fc=calc["dist_event_fc"],
+        val_ac=calc["dist_ac_yr"],
+        val_fc=calc["dist_fc_yr"],
+        day_counts=calc["dist_day_counts"],
+        taluka_day_counts=calc["taluka_day_counts"],
+    )
 
-    dates_yr = calc["dates_yr"]
-    months_yr = calc["months_yr"]
-    dist_event_ac = calc["dist_event_ac"]  # (days, N_dist)
-    dist_event_fc = calc["dist_event_fc"]  # (days, N_dist)
-    taluka_event_ac = calc["taluka_event_ac"]  # (days, N_tal)
-    taluka_event_fc = calc["taluka_event_fc"]  # (days, N_tal)
-    dist_day_counts = calc["dist_day_counts"]  # (N_dist,)
-    taluka_day_counts = calc["taluka_day_counts"]  # (N_tal,)
-    dist_ac_yr = calc["dist_ac_yr"]
-    dist_fc_yr = calc["dist_fc_yr"]
-    taluka_ac_yr = calc["taluka_ac_yr"]
-    taluka_fc_yr = calc["taluka_fc_yr"]
-    var = calc["var"]
 
-    districts = data["districts"]
-    taluka_meta_df = data["taluka_meta_df"]
-
-    # 1. Summary line(s)
-    total_area_days = int(dist_event_ac.sum())
-    partial_note = " (January to 24 September only)" if year == PARTIAL_YEAR else ""
-    rain_2026_note = " 2026 data is preliminary; some very heavy rain amounts may be overstated." if (year == PARTIAL_YEAR and var == "rain") else ""
-
+def _summary_sentence(v: EventView) -> str:
+    """Write the one-paragraph statewide summary shown above the map."""
+    total_area_days = int(v.ev_ac.sum())
+    rain_2026_note = " 2026 data is preliminary; some very heavy rain amounts may be overstated." if (v.year == PARTIAL_YEAR and v.var == "rain") else ""
     if total_area_days == 0:
-        summary_sentence = f"No {event_label} were recorded in {year}{partial_note} at this level.{rain_2026_note}"
-    elif how_to_count == "Fixed limits" and total_area_days < 10:
-        summary_sentence = f"Only {total_area_days} such days were recorded in {year}{partial_note}; this level is rare in area averages.{rain_2026_note}"
+        return f"No {v.event_label} were recorded in {v.year}{v.partial_note} at this level.{rain_2026_note}"
+    if v.how_to_count == "Fixed limits" and total_area_days < FEW_EVENT_DAYS:
+        return f"Only {total_area_days} such days were recorded in {v.year}{v.partial_note}; this level is rare in area averages.{rain_2026_note}"
+
+    most_idx = int(np.argmax(v.day_counts))
+    streaks = [find_longest_streak(v.ev_ac[:, j]) for j in range(len(v.districts))]
+    streak_idx = int(np.argmax(streaks))
+    return (
+        f"In {v.year}{v.partial_note}, {total_area_days} area-days with {v.event_label} across Maharashtra. "
+        f"Most affected: {v.districts[most_idx].title()} ({int(v.day_counts[most_idx])} days). "
+        f"Longest run: {streaks[streak_idx]} days in a row in {v.districts[streak_idx].title()}.{rain_2026_note}"
+    )
+
+
+def _district_index(v: EventView, name: str) -> int:
+    """Return the column of a district, or 0 if the name is unknown."""
+    return v.districts.index(name) if name in v.districts else 0
+
+
+def _map_counts(v: EventView, loaded: str) -> Dict[str, int]:
+    """Event days per district (statewide view) or per taluka (district view) for the map."""
+    if loaded == ALL_REGION:
+        return {d: int(v.day_counts[i]) for i, d in enumerate(v.districts)}
+    talukas = v.taluka_meta[v.taluka_meta["district"] == loaded]
+    return {row["taluka"]: int(v.taluka_day_counts[idx]) for idx, row in talukas.iterrows()}
+
+
+def _catch_counts(v: EventView, loaded: str) -> Dict[str, int]:
+    """Count caught, missed and falsely alarmed days, plus a 'same as yesterday' guess for comparison."""
+    if loaded == ALL_REGION:
+        ev_ac, ev_fc = v.ev_ac, v.ev_fc
     else:
-        # Most affected district & Longest streak
-        most_affected_idx = int(np.argmax(dist_day_counts))
-        most_affected_dist = districts[most_affected_idx].title()
-        most_affected_count = int(dist_day_counts[most_affected_idx])
+        d_idx = _district_index(v, loaded)
+        ev_ac, ev_fc = v.ev_ac[:, d_idx:d_idx + 1], v.ev_fc[:, d_idx:d_idx + 1]
+    yesterday_guess = np.zeros_like(ev_ac, dtype=bool)
+    yesterday_guess[1:] = ev_ac[:-1]
+    return {
+        "caught": int(np.sum(ev_ac & ev_fc)),
+        "missed": int(np.sum(ev_ac & (~ev_fc))),
+        "false_alarms": int(np.sum((~ev_ac) & ev_fc)),
+        "guess_caught": int(np.sum(ev_ac & yesterday_guess)),
+        "guess_false_alarms": int(np.sum((~ev_ac) & yesterday_guess)),
+    }
 
-        streaks = [find_longest_streak(dist_event_ac[:, j]) for j in range(len(districts))]
-        max_streak_idx = int(np.argmax(streaks))
-        max_streak_dist = districts[max_streak_idx].title()
-        max_streak_val = streaks[max_streak_idx]
 
-        summary_sentence = (
-            f"In {year}{partial_note}, {total_area_days} area-days with {event_label} across Maharashtra. "
-            f"Most affected: {most_affected_dist} ({most_affected_count} days). "
-            f"Longest run: {max_streak_val} days in a row in {max_streak_dist}.{rain_2026_note}"
-        )
+def _render_count_metrics(counts: Dict[str, int]) -> None:
+    """Show the caught, missed and false alarm counts as three metrics."""
+    col_caught, col_missed, col_false = st.columns(3)
+    col_caught.metric("Caught", counts["caught"], help="Event days that happened and the forecast flagged. Statewide, each district counts separately.")
+    col_missed.metric("Missed", counts["missed"], help="Event days that happened but the forecast did not flag.")
+    col_false.metric("False alarms", counts["false_alarms"], help="Days the forecast flagged as events that did not happen.")
 
-    # Main view layout
-    @st.fragment
-    def render_extreme_map_and_charts():
-        map_col, right_col = st.columns([0.75, 0.25])
 
-        with right_col:
-            with st.container(border=True):
-                st.subheader("Region")
-                with st.form("extreme_region_form", clear_on_submit=False):
-                    curr_idx = region_options.index(st.session_state.extreme_loaded_district)
-                    form_region = st.selectbox(
-                        "Region",
-                        options=region_options,
-                        index=curr_idx,
-                        label_visibility="collapsed",
-                    )
-                    load_btn = st.form_submit_button("Load", type="primary", width="stretch")
-
-                if load_btn:
-                    if st.session_state.extreme_loaded_district != form_region:
-                        with st.spinner("Loading map..."):
-                            st.session_state.extreme_loaded_district = form_region
-
-        # Prepare counts dict for Map
-        loaded_dist = st.session_state.extreme_loaded_district
-        if loaded_dist == "All Maharashtra":
-            counts_dict = {d: int(dist_day_counts[i]) for i, d in enumerate(districts)}
-        else:
-            # Taluka counts for this district
-            d_talukas = taluka_meta_df[taluka_meta_df["district"] == loaded_dist]
-            counts_dict = {}
-            for idx, r in d_talukas.iterrows():
-                counts_dict[r["taluka"]] = int(taluka_day_counts[idx])
-
-        with map_col:
-            st.info(summary_sentence)
+def _render_map(v: EventView, geojson: Dict[str, Any], loaded: str) -> None:
+    """Draw the event-day map for the loaded region."""
+    with map_slot("extreme"):
+        with st.spinner("Drawing map..."):
             m = build_extremes_folium_map(
-                counts_dict=counts_dict,
+                counts_dict=_map_counts(v, loaded),
                 districts_geojson=geojson,
-                selected_district=loaded_dist,
+                selected_district=loaded,
             )
-            st_folium(m, width="stretch", height=720, key="extreme_map", returned_objects=[])
+        st_folium(m, width="stretch", height=MAP_HEIGHT, key="extreme_map", returned_objects=[])
 
-        # Charts Section
-        st.divider()
-        chart_col1, chart_col2 = st.columns(2)
 
-        with chart_col1:
-            if loaded_dist == "All Maharashtra":
-                # State-wide daily event counts (sum across districts)
-                daily_event_series = dist_event_ac.sum(axis=1)
-                render_monthly_barchart(year, months_yr, daily_event_series, "All Maharashtra")
-            else:
-                d_idx = districts.index(loaded_dist) if loaded_dist in districts else 0
-                daily_event_series = dist_event_ac[:, d_idx]
-                render_monthly_barchart(year, months_yr, daily_event_series, loaded_dist.title())
-
-        with chart_col2:
-            if loaded_dist == "All Maharashtra":
-                # Default to most affected district, with selectbox to change
-                most_idx = int(np.argmax(dist_day_counts))
-                cal_dist = st.selectbox(
-                    "District calendar",
-                    options=[d.title() for d in districts],
-                    index=most_idx,
-                    key="extreme_cal_dist_select",
-                )
-                c_idx = districts.index(cal_dist.upper()) if cal_dist.upper() in districts else most_idx
-                render_district_calendar_heatmap(
-                    year,
-                    cal_dist,
-                    dates_yr,
-                    dist_event_ac[:, c_idx],
-                    dist_ac_yr[:, c_idx],
-                    var,
-                )
-            else:
-                d_idx = districts.index(loaded_dist) if loaded_dist in districts else 0
-                render_district_calendar_heatmap(
-                    year,
-                    loaded_dist,
-                    dates_yr,
-                    dist_event_ac[:, d_idx],
-                    dist_ac_yr[:, d_idx],
-                    var,
-                )
-
-        # Verification Section: "Did the forecast catch these days?"
-        st.divider()
-        st.subheader("Did the forecast catch these days?")
-
-        if loaded_dist == "All Maharashtra":
-            ev_ac = dist_event_ac
-            ev_fc = dist_event_fc
+def _render_charts(v: EventView, loaded: str) -> None:
+    """Show the monthly bar chart and the district calendar side by side."""
+    st.divider()
+    col_monthly, col_calendar = st.columns(2)
+    with col_monthly:
+        if loaded == ALL_REGION:
+            render_monthly_barchart(v.year, v.months, v.ev_ac.sum(axis=1), ALL_REGION)
         else:
-            d_idx = districts.index(loaded_dist) if loaded_dist in districts else 0
-            ev_ac = dist_event_ac[:, d_idx:d_idx+1]
-            ev_fc = dist_event_fc[:, d_idx:d_idx+1]
-
-        caught_count = int(np.sum(ev_ac & ev_fc))
-        missed_count = int(np.sum(ev_ac & (~ev_fc)))
-        false_alarms_count = int(np.sum((~ev_ac) & ev_fc))
-        total_a = caught_count + missed_count
-
-        # "Same as yesterday" persistence baseline
-        yesterday_guess = np.zeros_like(ev_ac, dtype=bool)
-        yesterday_guess[1:] = ev_ac[:-1]
-        cp_count = int(np.sum(ev_ac & yesterday_guess))
-        fp_count = int(np.sum((~ev_ac) & yesterday_guess))
-
-        col_m1, col_m2, col_m3 = st.columns(3)
-        col_m1.metric("Caught", caught_count)
-        col_m2.metric("Missed", missed_count)
-        col_m3.metric("False alarms", false_alarms_count)
-
-        if total_a == 0:
-            st.write(f"There were no {event_label} to catch in {year}{partial_note}.")
-        elif total_a < 10:
-            st.write(
-                f"Too few {event_label} to judge how well the forecast caught them{partial_note}. "
-                f"The forecast flagged {caught_count} caught and {false_alarms_count} false alarms."
-            )
-            st.write(
-                f"Too few {event_label} to judge how well a 'same as yesterday' guess would have done{partial_note}."
-            )
+            render_monthly_barchart(v.year, v.months, v.ev_ac[:, _district_index(v, loaded)], loaded.title())
+    with col_calendar:
+        if loaded == ALL_REGION:
+            _render_calendar_picker(v)
         else:
-            pct_val = (caught_count / total_a) * 100.0
-            st.write(
-                f"Of {total_a} {event_label}{partial_note}, the forecast flagged {caught_count} "
-                f"({pct_val:.0f}%). It also flagged {false_alarms_count} days that did not happen."
-            )
-            pct_cp = (cp_count / total_a) * 100.0
-            st.write(
-                f"A simple 'same as yesterday' guess would have flagged {cp_count} of them "
-                f"({pct_cp:.0f}%) but raised {fp_count} false alarms."
-            )
+            d_idx = _district_index(v, loaded)
+            render_district_calendar_heatmap(v.year, loaded, v.dates, v.ev_ac[:, d_idx], v.val_ac[:, d_idx], v.var)
 
-        # Timeline for selected area
-        unit = "°C" if var == "tmax" else "mm"
-        if loaded_dist == "All Maharashtra":
-            default_t_idx = int(np.argmax(dist_day_counts))
-            time_area_name = st.selectbox(
-                "Area timeline",
-                options=[d.title() for d in districts],
-                index=default_t_idx,
-                key="extreme_verification_timeline_select",
-            )
-            t_idx = districts.index(time_area_name.upper()) if time_area_name.upper() in districts else default_t_idx
-            tl_ac_ev = dist_event_ac[:, t_idx]
-            tl_fc_ev = dist_event_fc[:, t_idx]
-            tl_ac_val = dist_ac_yr[:, t_idx]
-            tl_fc_val = dist_fc_yr[:, t_idx]
-        else:
-            d_idx = districts.index(loaded_dist) if loaded_dist in districts else 0
-            time_area_name = loaded_dist.title()
-            tl_ac_ev = dist_event_ac[:, d_idx]
-            tl_fc_ev = dist_event_fc[:, d_idx]
-            tl_ac_val = dist_ac_yr[:, d_idx]
-            tl_fc_val = dist_fc_yr[:, d_idx]
 
-        # Build timeline scatter plot
-        fig_tl = go.Figure()
+# Own fragment, so changing the district redraws only this calendar
+@st.fragment
+def _render_calendar_picker(v: EventView) -> None:
+    """Let the user pick a district for the calendar; it starts on the most affected one."""
+    most_idx = int(np.argmax(v.day_counts))
+    cal_dist = st.selectbox(
+        "District calendar",
+        options=[d.title() for d in v.districts],
+        index=most_idx,
+        key="extreme_cal_dist_select",
+        help="The district whose event days are marked on the calendar.",
+    )
+    c_idx = v.districts.index(cal_dist.upper()) if cal_dist.upper() in v.districts else most_idx
+    render_district_calendar_heatmap(v.year, cal_dist, v.dates, v.ev_ac[:, c_idx], v.val_ac[:, c_idx], v.var)
 
-        # Caught days: both actual and forecast flagged
-        caught_mask = tl_ac_ev & tl_fc_ev
-        if np.any(caught_mask):
-            fig_tl.add_trace(go.Scatter(
-                x=[dates_yr[i] for i in np.where(caught_mask)[0]],
-                y=[1] * int(caught_mask.sum()),
-                mode="markers",
-                name="Caught (actual & forecast)",
-                marker=dict(
-                    symbol="star",
-                    size=13,
-                    color="#2ca02c",
-                    line=dict(width=1.5, color="#1b631b")
-                ),
-                customdata=np.column_stack([tl_fc_val[caught_mask], tl_ac_val[caught_mask]]),
-                hovertemplate="<b>%{x|%d %b %Y}</b><br>Forecast: %{customdata[0]:.1f} " + unit + "<br>Actual: %{customdata[1]:.1f} " + unit + "<extra>Caught</extra>",
-            ))
 
-        # Missed days: actual event only (not flagged by forecast)
-        missed_mask = tl_ac_ev & (~tl_fc_ev)
-        if np.any(missed_mask):
-            fig_tl.add_trace(go.Scatter(
-                x=[dates_yr[i] for i in np.where(missed_mask)[0]],
-                y=[1] * int(missed_mask.sum()),
-                mode="markers",
-                name="Missed (actual only)",
-                marker=dict(
-                    symbol="circle",
-                    size=10,
-                    color="#d95f02",
-                ),
-                customdata=np.column_stack([tl_fc_val[missed_mask], tl_ac_val[missed_mask]]),
-                hovertemplate="<b>%{x|%d %b %Y}</b><br>Forecast: %{customdata[0]:.1f} " + unit + "<br>Actual: %{customdata[1]:.1f} " + unit + "<extra>Missed</extra>",
-            ))
-
-        # False alarms: forecast flagged only (not actual event)
-        fa_mask = (~tl_ac_ev) & tl_fc_ev
-        if np.any(fa_mask):
-            fig_tl.add_trace(go.Scatter(
-                x=[dates_yr[i] for i in np.where(fa_mask)[0]],
-                y=[1] * int(fa_mask.sum()),
-                mode="markers",
-                name="False alarm (forecast only)",
-                marker=dict(
-                    symbol="circle-open",
-                    size=10,
-                    color="#1f77b4",
-                    line=dict(width=2, color="#1f77b4")
-                ),
-                customdata=np.column_stack([tl_fc_val[fa_mask], tl_ac_val[fa_mask]]),
-                hovertemplate="<b>%{x|%d %b %Y}</b><br>Forecast: %{customdata[0]:.1f} " + unit + "<br>Actual: %{customdata[1]:.1f} " + unit + "<extra>False alarm</extra>",
-            ))
-
-        # If no events occurred at all on timeline, show an empty placeholder line across year
-        if not (np.any(caught_mask) or np.any(missed_mask) or np.any(fa_mask)):
-            fig_tl.add_trace(go.Scatter(
-                x=[dates_yr[0], dates_yr[-1]],
-                y=[1, 1],
-                mode="lines",
-                line=dict(dash="dot", color="#d1d5db"),
-                hoverinfo="skip",
-                showlegend=False,
-            ))
-
-        fig_tl.update_layout(
-            title=f"Event timeline — {time_area_name} ({year})",
-            height=160,
-            margin=dict(l=40, r=20, t=35, b=25),
-            yaxis=dict(showticklabels=False, showgrid=False, zeroline=False, range=[0.5, 1.5]),
-            xaxis=dict(showgrid=True, zeroline=False),
-            template="plotly_white",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            hovermode="closest",
+def _render_catch_text(v: EventView, counts: Dict[str, int]) -> None:
+    """Explain in words how many event days the forecast caught, next to a 'same as yesterday' guess."""
+    caught, false_alarms = counts["caught"], counts["false_alarms"]
+    total = caught + counts["missed"]
+    if total == 0:
+        st.write(f"There were no {v.event_label} to catch in {v.year}{v.partial_note}.")
+    elif total < FEW_EVENT_DAYS:
+        st.write(
+            f"Too few {v.event_label} to judge how well the forecast caught them{v.partial_note}. "
+            f"The forecast flagged {caught} caught and {false_alarms} false alarms."
         )
-        st.plotly_chart(fig_tl, width="stretch", config={"displayModeBar": False})
+        st.write(f"Too few {v.event_label} to judge how well a 'same as yesterday' guess would have done{v.partial_note}.")
+    else:
+        st.write(
+            f"Of {total} {v.event_label}{v.partial_note}, the forecast flagged {caught} "
+            f"({caught / total * 100.0:.0f}%). It also flagged {false_alarms} days that did not happen."
+        )
+        st.write(
+            f"A simple 'same as yesterday' guess would have flagged {counts['guess_caught']} of them "
+            f"({counts['guess_caught'] / total * 100.0:.0f}%) but raised {counts['guess_false_alarms']} false alarms."
+        )
 
+
+def _add_timeline_markers(fig: go.Figure, v: EventView, mask: np.ndarray, idx: int, name: str, label: str, marker: Dict[str, Any]) -> None:
+    """Add one trace of event markers (one dot per day in `mask`) to the timeline."""
+    if not np.any(mask):
+        return
+    unit = v.unit
+    fig.add_trace(go.Scatter(
+        x=[v.dates[i] for i in np.where(mask)[0]],
+        y=[1] * int(mask.sum()),
+        mode="markers",
+        name=name,
+        marker=marker,
+        customdata=np.column_stack([v.val_fc[:, idx][mask], v.val_ac[:, idx][mask]]),
+        hovertemplate="<b>%{x|%d %b %Y}</b><br>Forecast: %{customdata[0]:.1f} " + unit + "<br>Actual: %{customdata[1]:.1f} " + unit + f"<extra>{label}</extra>",
+    ))
+
+
+def _timeline_figure(v: EventView, area_name: str, idx: int) -> go.Figure:
+    """Build the caught / missed / false alarm timeline for one district."""
+    ac_ev, fc_ev = v.ev_ac[:, idx], v.ev_fc[:, idx]
+    caught, missed, false_alarm = ac_ev & fc_ev, ac_ev & (~fc_ev), (~ac_ev) & fc_ev
+    fig = go.Figure()
+    _add_timeline_markers(fig, v, caught, idx, "Caught (actual & forecast)", "Caught",
+                          dict(symbol="star", size=13, color="#2ca02c", line=dict(width=1.5, color="#1b631b")))
+    _add_timeline_markers(fig, v, missed, idx, "Missed (actual only)", "Missed",
+                          dict(symbol="circle", size=10, color="#d95f02"))
+    _add_timeline_markers(fig, v, false_alarm, idx, "False alarm (forecast only)", "False alarm",
+                          dict(symbol="circle-open", size=10, color="#1f77b4", line=dict(width=2, color="#1f77b4")))
+    if not (np.any(caught) or np.any(missed) or np.any(false_alarm)):
+        # An empty year still needs a line so the axis shows
+        fig.add_trace(go.Scatter(
+            x=[v.dates[0], v.dates[-1]],
+            y=[1, 1],
+            mode="lines",
+            line=dict(dash="dot", color="#d1d5db"),
+            hoverinfo="skip",
+            showlegend=False,
+        ))
+    fig.update_layout(
+        title=f"Event timeline — {area_name} ({v.year})",
+        height=CHART_HEIGHTS["timeline"],
+        margin=dict(l=40, r=20, t=35, b=25),
+        yaxis=dict(showticklabels=False, showgrid=False, zeroline=False, range=[0.5, 1.5]),
+        xaxis=dict(showgrid=True, zeroline=False),
+        template="plotly_white",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        hovermode="closest",
+    )
+    return fig
+
+
+# Own fragment, so changing the timeline area does not rebuild the map
+@st.fragment
+def _render_timeline(v: EventView, loaded: str) -> None:
+    """Show the timeline for the loaded district, or let the user pick one when viewing the whole state."""
+    if loaded == ALL_REGION:
+        default_idx = int(np.argmax(v.day_counts))
+        area_name = st.selectbox(
+            "Area timeline",
+            options=[d.title() for d in v.districts],
+            index=default_idx,
+            key="extreme_verification_timeline_select",
+            help="The district to show caught, missed and false alarm days for.",
+        )
+        idx = v.districts.index(area_name.upper()) if area_name.upper() in v.districts else default_idx
+    else:
+        idx = _district_index(v, loaded)
+        area_name = loaded.title()
+    with chart_slot("timeline"):
+        show_plotly(_timeline_figure(v, area_name, idx))
+
+
+@st.fragment
+def _render_map_and_charts(v: EventView, geojson: Dict[str, Any], summary_sentence: str) -> None:
+    """Counts first, then the map, the charts and the folded-away detail."""
+    loaded = st.session_state.extreme_loaded_district
+    counts = _catch_counts(v, loaded)
+    _render_count_metrics(counts)
+    st.info(summary_sentence)
+    _render_map(v, geojson, loaded)
+    _render_charts(v, loaded)
+    with st.expander("Did the forecast catch these days?"):
+        _render_catch_text(v, counts)
+        _render_timeline(v, loaded)
         st.caption("Based on the forecast made from the day before; judged against ERA5-Land values, not station records.")
 
-    render_extreme_map_and_charts()
+
+def render_extreme_events_tab(apply_rain_scale: Optional[bool] = None) -> None:
+    """Render the Extreme Events tab. The sidebar toggle decides rain correction, so the argument is unused."""
+    geojson = load_geojson()
+    with st.spinner("Loading extreme events..."):
+        data = get_extreme_events_data()
+    year, how_to_count, event_label, apply_rain_scale = _render_sidebar_controls()
+    view = _load_event_view(data, year, how_to_count, event_label, apply_rain_scale)
+    _render_map_and_charts(view, geojson, _summary_sentence(view))

@@ -13,13 +13,13 @@ Reads bundle data files:
 - `ui_ready_bundle/data/meta.json`
 Provides `date_to_index()`, `index_to_date()`, `build_grid_assignment()`,
 `get_nearest_fallback_cells()`, `get_daily_cells()`, `district_summary()`,
-`compute_taluka_summary()`, `run_prediction()`, and constants `FIRST_DATE`, `LAST_DATE`, `VARIABLES`.
+`compute_taluka_summary()`, and constants `FIRST_DATE`, `LAST_DATE`, `VARIABLES`.
 Called by almost all application view modules.
 """
 
 # ---- Imports ----
 from datetime import date
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -36,19 +36,27 @@ from dashboard.common.data_loader import (
     load_mask,
     load_mask_v3,
     load_meta,
+    load_rain_scale_k,
     load_talukas_geojson,
 )
-from ui_ready_bundle.model_inference import LAT_GRID, LON_GRID, predict
+from ui_ready_bundle.model_inference import LAT_GRID, LON_GRID
 
 # ---- Constants ----
 FIRST_DATE = date(2022, 1, 1)
 LAST_DATE = date(2026, 9, 24)  # 2026 data ends on 2026-09-24
+GRID_ROWS = 67
+GRID_COLS = 91
+WINDOW_DAYS = 7  # days of past weather the network looks at
+METRICS = ["tmax", "tmin", "rain", "actual_tmax", "actual_tmin", "actual_rain"]  # per-cell columns that get averaged
+N_INPUT_CHANNELS = 9  # variables fed to the network per day
+SMALL_TALUKA_KM2 = 116.0  # below this a taluka is smaller than one forecast cell
 
 VARIABLES = {
     "tmax": ("Max temp", "°C"),
     "tmin": ("Min temp", "°C"),
     "rain": ("Rainfall", "mm"),
 }
+VARIABLE_INDEX = {name: i for i, name in enumerate(VARIABLES)}  # channel of each variable in the data arrays
 
 
 # ---- Pure helpers ----
@@ -82,7 +90,28 @@ def index_to_date(i: int) -> date:
 
 
 # ---- Cached loaders ----
-@st.cache_data
+def _cell_coordinates(mask: np.ndarray) -> pd.DataFrame:
+    """Row, column, latitude and longitude of every cell where `mask` is True."""
+    rows, cols = np.where(mask)
+    return pd.DataFrame({
+        "row": rows,
+        "col": cols,
+        "lat": [LAT_GRID[r] for r in rows],
+        "lon": [LON_GRID[c] for c in cols],
+    })
+
+
+def _legacy_grid() -> pd.DataFrame:
+    """Version 2 grid: cells chosen by cell centre, each assigned the district it falls in."""
+    mask = load_mask()
+    d_id = load_district_id()
+    districts = load_meta()["districts"]
+    df = _cell_coordinates(mask)
+    df["district"] = [districts[d_id[r, c]] if d_id[r, c] >= 0 else None for r, c in zip(df["row"], df["col"])]
+    return df
+
+
+@st.cache_data(show_spinner=False)
 def build_grid_assignment(version: str = "v3") -> pd.DataFrame:
     """Build grid coordinate and primary district assignment table.
 
@@ -97,52 +126,21 @@ def build_grid_assignment(version: str = "v3") -> pd.DataFrame:
         DataFrame with columns [row, col, lat, lon, district].
     """
     if version == "v2":
-        mask = load_mask()
-        d_id = load_district_id()
-        meta = load_meta()
-        districts = meta["districts"]
-
-        rows, cols = np.where(mask)
-        lats = [LAT_GRID[r] for r in rows]
-        lons = [LON_GRID[c] for c in cols]
-        d_names = [districts[d_id[r, c]] if d_id[r, c] >= 0 else None for r, c in zip(rows, cols)]
-
-        df = pd.DataFrame({
-            "row": rows,
-            "col": cols,
-            "lat": lats,
-            "lon": lons,
-            "district": d_names,
-        })
-        return df
-
-    # v3 grid assignment
+        return _legacy_grid()
     try:
         mask = load_mask_v3()
-        overlap_df = load_cell_district_overlap()
         primary_d = (
-            overlap_df.sort_values("area_fraction", ascending=False)
+            load_cell_district_overlap().sort_values("area_fraction", ascending=False)
             .groupby(["row", "col"], as_index=False)
             .first()[["row", "col", "district"]]
         )
     except Exception:
         return build_grid_assignment(version="v2")
-
-    rows, cols = np.where(mask)
-    lats = [LAT_GRID[r] for r in rows]
-    lons = [LON_GRID[c] for c in cols]
-
-    df = pd.DataFrame({
-        "row": rows,
-        "col": cols,
-        "lat": lats,
-        "lon": lons,
-    })
-    df = df.merge(primary_d, on=["row", "col"], how="left")
-    return df
+    # Each cell goes to the district that covers most of it
+    return _cell_coordinates(mask).merge(primary_d, on=["row", "col"], how="left")
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def get_nearest_fallback_cells(version: str = "v3") -> Dict[str, Dict[str, Any]]:
     """Find nearest valid land cell centroid for districts having 0 weight in overlap table.
 
@@ -199,17 +197,15 @@ def get_nearest_fallback_cells(version: str = "v3") -> Dict[str, Dict[str, Any]]
 def get_daily_cells(
     day_idx: int,
     apply_rain_scale: bool = False,
-    custom_prediction: Optional[Dict[str, Any]] = None,
     version: str = "v3",
 ) -> pd.DataFrame:
     """Extract 2,717 active cell values for a given day in physical units.
 
-    Applies the rain bias multiplier (1.164x) to forecast rainfall only (never to actuals).
+    Applies the rain bias multiplier to forecast rainfall only (never to actuals).
 
     Args:
         day_idx: Target date day index.
-        apply_rain_scale: Whether the 1.164 multiplier toggle is active.
-        custom_prediction: Optional dict from what-if simulation forward pass.
+        apply_rain_scale: Whether the rain multiplier toggle is active.
         version: Grid mask version ('v3' default).
 
     Returns:
@@ -220,24 +216,12 @@ def get_daily_cells(
     rows = cells["row"].values
     cols = cells["col"].values
 
-    if custom_prediction is not None:
-        p_tmax = np.asarray(custom_prediction["tmax"])
-        p_tmin = np.asarray(custom_prediction["tmin"])
-        p_rain = np.asarray(custom_prediction["rain"])
-        cells["tmax"] = p_tmax[rows, cols]
-        cells["tmin"] = p_tmin[rows, cols]
-        rain_vals = p_rain[rows, cols]
-    else:
-        fc = load_forecast_data()[day_idx]  # [3, 67, 91]
-        cells["tmax"] = fc[0, rows, cols]
-        cells["tmin"] = fc[1, rows, cols]
-        rain_vals = fc[2, rows, cols].copy()
-
+    fc = load_forecast_data()[day_idx]  # [3, 67, 91]
+    cells["tmax"] = fc[0, rows, cols]
+    cells["tmin"] = fc[1, rows, cols]
+    rain_vals = fc[2, rows, cols].copy()
     if apply_rain_scale:
-        meta = load_meta()
-        rain_scale_k = float(meta.get("rain_scale_k", 1.164))
-        rain_vals = np.clip(rain_vals * rain_scale_k, 0, None)
-
+        rain_vals = np.clip(rain_vals * load_rain_scale_k(), 0, None)
     cells["rain"] = rain_vals
 
     act = load_actual_data()[day_idx]  # [3, 67, 91]
@@ -245,14 +229,45 @@ def get_daily_cells(
     cells["actual_tmin"] = act[1, rows, cols]
     cells["actual_rain"] = act[2, rows, cols]
     cells["approximate"] = False
-
     return cells
+
+
+def _weighted_district_rows(cells: pd.DataFrame, all_districts: List[str]) -> pd.DataFrame:
+    """Area-weighted mean of each metric for every district that has cells of its own."""
+    merged = load_cell_district_overlap().merge(cells[["row", "col"] + METRICS], on=["row", "col"], how="inner")
+    rows = []
+    for d in all_districts:
+        d_subset = merged[merged["district"] == d]
+        total_weight = d_subset["area_fraction"].sum()
+        if total_weight > 0:
+            d_dict = {"district": d, "approximate": False}
+            for m in METRICS:
+                d_dict[m] = float((d_subset[m] * d_subset["area_fraction"]).sum() / total_weight)
+            rows.append(d_dict)
+    return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["district", "approximate"] + METRICS)
+
+
+def _fallback_district_rows(cells: pd.DataFrame, missing: List[str], version: str) -> List[Dict[str, Any]]:
+    """Rows for districts with no cells of their own (Mumbai), taken from the nearest cell."""
+    fallbacks = get_nearest_fallback_cells(version=version)
+    rows = []
+    for d in missing:
+        if d not in fallbacks:
+            continue
+        fb = fallbacks[d]
+        match_cell = cells[(cells["row"] == fb["row"]) & (cells["col"] == fb["col"])]
+        if not match_cell.empty:
+            row_vals = match_cell.iloc[0].to_dict()
+            row_dict = {"district": d, "approximate": True}
+            for m in METRICS:
+                row_dict[m] = row_vals[m]
+            rows.append(row_dict)
+    return rows
 
 
 def district_summary(
     day_idx: int,
     apply_rain_scale: bool = False,
-    custom_prediction: Optional[Dict[str, Any]] = None,
     version: str = "v3",
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Compute area-weighted district means from cell_district_overlap.csv.
@@ -262,64 +277,25 @@ def district_summary(
     Returns:
         Tuple of (summary_df, cells_df) covering all 36 Maharashtra districts.
     """
-    cells = get_daily_cells(day_idx, apply_rain_scale=apply_rain_scale, custom_prediction=custom_prediction, version=version)
-    meta = load_meta()
-    all_districts = meta["districts"]
-    metrics = ["tmax", "tmin", "rain", "actual_tmax", "actual_tmin", "actual_rain"]
+    cells = get_daily_cells(day_idx, apply_rain_scale=apply_rain_scale, version=version)
+    all_districts = load_meta()["districts"]
 
     try:
-        overlap_df = load_cell_district_overlap()
-        merged = overlap_df.merge(cells[["row", "col"] + metrics], on=["row", "col"], how="inner")
-
-        summary_rows = []
-        for d in all_districts:
-            d_subset = merged[merged["district"] == d]
-            total_weight = d_subset["area_fraction"].sum()
-            if total_weight > 0:
-                d_dict = {"district": d, "approximate": False}
-                for m in metrics:
-                    d_dict[m] = float((d_subset[m] * d_subset["area_fraction"]).sum() / total_weight)
-                summary_rows.append(d_dict)
-
-        summary = pd.DataFrame(summary_rows) if summary_rows else pd.DataFrame(columns=["district", "approximate"] + metrics)
+        summary = _weighted_district_rows(cells, all_districts)
     except Exception:
-        summary = cells.groupby("district", as_index=False)[metrics].mean()
+        summary = cells.groupby("district", as_index=False)[METRICS].mean()
         summary["approximate"] = False
 
     missing = [d for d in all_districts if d not in summary["district"].values]
-    if missing:
-        fallbacks = get_nearest_fallback_cells(version=version)
-        fallback_rows = []
-        for d in missing:
-            if d in fallbacks:
-                fb = fallbacks[d]
-                r, c = fb["row"], fb["col"]
-                match_cell = cells[(cells["row"] == r) & (cells["col"] == c)]
-                if not match_cell.empty:
-                    row_vals = match_cell.iloc[0].to_dict()
-                    row_dict = {
-                        "district": d,
-                        "approximate": True,
-                    }
-                    for m in metrics:
-                        row_dict[m] = row_vals[m]
-                    fallback_rows.append(row_dict)
-
-        if fallback_rows:
-            fb_df = pd.DataFrame(fallback_rows)
-            summary = pd.concat([summary, fb_df], ignore_index=True)
+    fallback_rows = _fallback_district_rows(cells, missing, version) if missing else []
+    if fallback_rows:
+        summary = pd.concat([summary, pd.DataFrame(fallback_rows)], ignore_index=True)
 
     summary = summary.sort_values("district").reset_index(drop=True)
     summary["note"] = summary["approximate"].apply(
         lambda app: "approximate (nearest 11 km cell)" if app else ""
     )
-
     return summary, cells
-
-
-def run_prediction(model, X_sample, rain_scale: Optional[float] = None) -> Dict[str, Any]:
-    """Run model forward prediction wrapper on normalized X_sample."""
-    return predict(model, X_sample, rain_scale=rain_scale)
 
 
 def compute_taluka_summary(cells_df: pd.DataFrame) -> pd.DataFrame:
@@ -327,15 +303,14 @@ def compute_taluka_summary(cells_df: pd.DataFrame) -> pd.DataFrame:
     overlap_df = load_cell_taluka_overlap()
     talukas_gj = load_talukas_geojson()
 
-    metrics = ["tmax", "tmin", "rain", "actual_tmax", "actual_tmin", "actual_rain"]
-    merged = overlap_df.merge(cells_df[["row", "col"] + metrics], on=["row", "col"], how="inner")
+    merged = overlap_df.merge(cells_df[["row", "col"] + METRICS], on=["row", "col"], how="inner")
 
     grouped = merged.groupby("taluka_id")
     rows = []
     for t_id, group in grouped:
         total_w = group["area_fraction"].sum()
         row_dict = {"taluka_id": int(t_id)}
-        for m in metrics:
+        for m in METRICS:
             row_dict[m] = float((group[m] * group["area_fraction"]).sum() / total_w) if total_w > 0 else 0.0
         rows.append(row_dict)
 

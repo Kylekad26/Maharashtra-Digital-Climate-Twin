@@ -18,3 +18,5 @@ regression_current.txt
 
 # release assets
 *.zip
+
+.claude/

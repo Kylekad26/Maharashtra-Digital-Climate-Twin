@@ -13,9 +13,7 @@ Called by `whatif_view.py`.
 """
 
 # ---- Imports ----
-import json
-from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -28,34 +26,102 @@ from dashboard.common.data_loader import (
     load_cube9_ui,
     load_land_mask,
     load_meta,
+    load_rain_scale_k,
+    load_stats,
     load_talukas_geojson,
 )
-from dashboard.common.district_logic import build_grid_assignment
+from dashboard.common.district_logic import VARIABLE_INDEX, WINDOW_DAYS, build_grid_assignment
 from ui_ready_bundle.model_inference import predict
 
-# ---- Constants ----
-ROOT = Path(__file__).resolve().parents[2]   # repository root
-BUNDLE = ROOT / "ui_ready_bundle"
+# ---- Helpers ----
+def _perturbed_window(X_orig: np.ndarray, scenario_var: str, amount: float, scope: str) -> np.ndarray:
+    """Copy of the input window with `amount` added to one variable, on land cells only.
 
-VAR_NAMES = {
-    "tmax": "Yesterday's high temperature",
-    "tmin": "Yesterday's low temperature",
-    "rain": "Yesterday's rainfall",
-}
+    The change is applied in physical units, then converted back to the network's normalised units.
+    """
+    var_idx = VARIABLE_INDEX[scenario_var]
+    stats = load_stats()
+    target_mean = float(stats["target_mean"][var_idx])
+    target_std = float(stats["target_std"][var_idx])
+    land_mask = load_land_mask()
+    day_slice = slice(-1, None) if scope == "Yesterday only" else slice(0, WINDOW_DAYS)
 
-VAR_DISPLAY = {
-    "Yesterday's high temperature": "tmax",
-    "Yesterday's low temperature": "tmin",
-    "Yesterday's rainfall": "rain",
-}
+    X_scen = X_orig.copy()
+    phys = X_scen[day_slice, var_idx] * target_std + target_mean
+    phys[:, land_mask] += amount
+    if scenario_var == "rain":
+        phys[:, land_mask] = np.clip(phys[:, land_mask], 0.0, None)  # rain cannot go below zero
+    X_scen[day_slice, var_idx] = (phys - target_mean) / target_std
+    return X_scen
 
-STATS_PATH = BUNDLE / "stats.json"
-with STATS_PATH.open(encoding="utf-8") as f:
-    STATS = json.load(f)
+
+def _cell_table(base_pred: Dict[str, Any], scen_pred: Dict[str, Any]) -> Tuple[pd.DataFrame, List[str]]:
+    """Per-cell baseline, scenario and change columns; also returns the names of those columns."""
+    cells = build_grid_assignment(version="v3").copy()
+    rows = cells["row"].values
+    cols = cells["col"].values
+
+    cell_data = {}
+    for v in ["tmax", "tmin", "rain"]:
+        b_grid = np.array(base_pred[v], dtype=float)
+        s_grid = np.array(scen_pred[v], dtype=float)
+        cell_data[f"base_{v}"] = b_grid[rows, cols]
+        cell_data[f"scen_{v}"] = s_grid[rows, cols]
+        cell_data[f"delta_{v}"] = cell_data[f"scen_{v}"] - cell_data[f"base_{v}"]
+    for k, arr in cell_data.items():
+        cells[k] = arr
+    return cells, list(cell_data.keys())
+
+
+def _district_summaries(cells: pd.DataFrame, keys: List[str], districts: List[str]) -> pd.DataFrame:
+    """Area-weighted district averages of the per-cell columns."""
+    overlap = load_cell_district_overlap()
+    merged = overlap.merge(cells[["row", "col"] + keys], on=["row", "col"], how="inner")
+
+    rows = []
+    for d in districts:
+        d_sub = merged[merged["district"] == d]
+        total_w = d_sub["area_fraction"].sum()
+        d_dict = {"district": d}
+        if total_w > 0:
+            for k in keys:
+                d_dict[k] = float((d_sub[k] * d_sub["area_fraction"]).sum() / total_w)
+        else:
+            # Mumbai and similar districts have no cell centre of their own
+            match = cells[cells["district"] == d]
+            for k in keys:
+                d_dict[k] = float(match[k].mean()) if not match.empty else 0.0
+        rows.append(d_dict)
+    return pd.DataFrame(rows)
+
+
+def _taluka_summaries(cells: pd.DataFrame, keys: List[str]) -> pd.DataFrame:
+    """Area-weighted taluka averages of the per-cell columns, joined to each taluka's name and district."""
+    overlap = load_cell_taluka_overlap()
+    merged = overlap.merge(cells[["row", "col"] + keys], on=["row", "col"], how="inner")
+
+    summary_rows = []
+    for t_id, grp in merged.groupby("taluka_id"):
+        tot_w = grp["area_fraction"].sum()
+        t_dict = {"taluka_id": int(t_id)}
+        for k in keys:
+            t_dict[k] = float((grp[k] * grp["area_fraction"]).sum() / tot_w) if tot_w > 0 else 0.0
+        summary_rows.append(t_dict)
+
+    meta_rows = []
+    for f in load_talukas_geojson()["features"]:
+        p = f["properties"]
+        meta_rows.append({
+            "taluka_id": int(p["taluka_id"]),
+            "taluka": p["taluka"],
+            "district": p["current_district"],
+            "area_km2": float(p.get("area_km2", 0.0)),
+        })
+    return pd.DataFrame(meta_rows).merge(pd.DataFrame(summary_rows), on="taluka_id", how="left")
 
 
 # ---- Cached loaders ----
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def run_whatif_scenario(
     day_idx: int,
     scenario_var: str,
@@ -72,120 +138,22 @@ def run_whatif_scenario(
         day_idx: Integer index of prediction date (0 = 2022-01-01).
         scenario_var: 'tmax', 'tmin', or 'rain'.
         amount: Shift in physical units (°C or mm).
-        scope: 'Yesterday only' or 'All 7 days'.
-        apply_rain_scale: Whether the 1.164 rain multiplier toggle is active.
+        scope: 'Yesterday only' or 'The last 7 days'.
+        apply_rain_scale: Whether the rain multiplier toggle is active.
 
     Returns:
         Dict with keys: cells, district_df, taluka_df, statewide_delta.
     """
     models = get_model()
-    cube = load_cube9_ui()
-    meta = load_meta()
-    land_mask = load_land_mask()
-    rain_scale = float(meta.get("rain_scale_k", 1.164)) if apply_rain_scale else None
+    rain_scale = load_rain_scale_k() if apply_rain_scale else None
 
-    # 1. Extract 7-day input window
-    X_orig = np.array(cube[day_idx : day_idx + 7], dtype=np.float32)  # (7, 9, 67, 91)
-    X_scen = X_orig.copy()
-
-    var_idx = {"tmax": 0, "tmin": 1, "rain": 2}[scenario_var]
-    target_mean = float(STATS["target_mean"][var_idx])
-    target_std = float(STATS["target_std"][var_idx])
-
-    # 2. Determine target day slices
-    day_slice = slice(-1, None) if scope == "Yesterday only" else slice(0, 7)
-
-    # 3. Apply scenario perturbation in PHYSICAL units at land cells only
-    phys = X_scen[day_slice, var_idx] * target_std + target_mean
-    phys[:, land_mask] += amount
-    if scenario_var == "rain":
-        phys[:, land_mask] = np.clip(phys[:, land_mask], 0.0, None)
-
-    # Convert back to normalized z-scores
-    X_scen[day_slice, var_idx] = (phys - target_mean) / target_std
-
-    # 4. Run model inference for baseline & scenario
+    X_orig = np.array(load_cube9_ui()[day_idx : day_idx + WINDOW_DAYS], dtype=np.float32)  # (7, 9, 67, 91)
+    X_scen = _perturbed_window(X_orig, scenario_var, amount, scope)
     base_pred = predict(models, X_orig, rain_scale=rain_scale)
     scen_pred = predict(models, X_scen, rain_scale=rain_scale)
 
-    # 5. Build per-cell data
-    cells = build_grid_assignment(version="v3").copy()
-    rows = cells["row"].values
-    cols = cells["col"].values
-
-    cell_data = {}
-    for v in ["tmax", "tmin", "rain"]:
-        b_grid = np.array(base_pred[v], dtype=float)
-        s_grid = np.array(scen_pred[v], dtype=float)
-        cell_data[f"base_{v}"] = b_grid[rows, cols]
-        cell_data[f"scen_{v}"] = s_grid[rows, cols]
-        cell_data[f"delta_{v}"] = cell_data[f"scen_{v}"] - cell_data[f"base_{v}"]
-
-    for k, arr in cell_data.items():
-        cells[k] = arr
-
-    # 6. Compute district summaries (area-weighted)
-    overlap_dist = load_cell_district_overlap()
-    merged_dist = overlap_dist.merge(
-        cells[["row", "col"] + list(cell_data.keys())],
-        on=["row", "col"],
-        how="inner",
-    )
-
-    dist_rows = []
-    for d in meta["districts"]:
-        d_sub = merged_dist[merged_dist["district"] == d]
-        total_w = d_sub["area_fraction"].sum()
-        if total_w > 0:
-            d_dict = {"district": d}
-            for k in cell_data.keys():
-                d_dict[k] = float((d_sub[k] * d_sub["area_fraction"]).sum() / total_w)
-            dist_rows.append(d_dict)
-        else:
-            # Fallback for Mumbai or districts with 0 direct land cell centroids
-            d_dict = {"district": d}
-            match = cells[cells["district"] == d]
-            if not match.empty:
-                for k in cell_data.keys():
-                    d_dict[k] = float(match[k].mean())
-            else:
-                for k in cell_data.keys():
-                    d_dict[k] = 0.0
-            dist_rows.append(d_dict)
-
-    district_df = pd.DataFrame(dist_rows)
-
-    # 7. Compute taluka summaries (area-weighted)
-    overlap_tal = load_cell_taluka_overlap()
-    talukas_gj = load_talukas_geojson()
-    merged_tal = overlap_tal.merge(
-        cells[["row", "col"] + list(cell_data.keys())],
-        on=["row", "col"],
-        how="inner",
-    )
-
-    tal_rows = []
-    for t_id, grp in merged_tal.groupby("taluka_id"):
-        tot_w = grp["area_fraction"].sum()
-        t_dict = {"taluka_id": int(t_id)}
-        for k in cell_data.keys():
-            t_dict[k] = float((grp[k] * grp["area_fraction"]).sum() / tot_w) if tot_w > 0 else 0.0
-        tal_rows.append(t_dict)
-    tal_summary_df = pd.DataFrame(tal_rows)
-
-    meta_recs = []
-    for f in talukas_gj["features"]:
-        p = f["properties"]
-        meta_recs.append({
-            "taluka_id": int(p["taluka_id"]),
-            "taluka": p["taluka"],
-            "district": p["current_district"],
-            "area_km2": float(p.get("area_km2", 0.0)),
-        })
-    meta_taluka_df = pd.DataFrame(meta_recs)
-    taluka_df = meta_taluka_df.merge(tal_summary_df, on="taluka_id", how="left")
-
-    # 8. Compute statewide land changes
+    cells, keys = _cell_table(base_pred, scen_pred)
+    land_mask = load_land_mask()
     statewide_delta = {}
     for v in ["tmax", "tmin", "rain"]:
         diff_grid = np.array(scen_pred[v], dtype=float) - np.array(base_pred[v], dtype=float)
@@ -193,8 +161,8 @@ def run_whatif_scenario(
 
     return {
         "cells": cells,
-        "district_df": district_df,
-        "taluka_df": taluka_df,
+        "district_df": _district_summaries(cells, keys, load_meta()["districts"]),
+        "taluka_df": _taluka_summaries(cells, keys),
         "statewide_delta": statewide_delta,
     }
 
